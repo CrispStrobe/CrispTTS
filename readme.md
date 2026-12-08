@@ -16,7 +16,7 @@ NOTE: This is in experimental / work in progress state. Some Python-only models 
 ## Features
 
 - **37+ TTS Engine Support**:
-  - **CrispASR native C++ engines** (16 backends, auto-download, no Python ML deps):
+  - **CrispASR native C++ engines** (71 backend names in v0.8.57, no Python ML dependencies):
     - Kokoro (multilingual, Apache 2.0)
     - Orpheus + Kartoffel-Orpheus DE (19 German speakers, llama3.2 license)
     - Qwen3-TTS (voice cloning + voice design, Apache 2.0)
@@ -33,6 +33,10 @@ NOTE: This is in experimental / work in progress state. Some Python-only models 
     - CSM/Sesame (Llama backbone + Mimi codec, causal mode, voice cloning)
     - OmniVoice (Qwen3 masked iterative, 600+ languages, voice cloning)
     - MOSS-TTS-Local (4B transformer + codec-v2, 48 kHz)
+    - Current additions include Supertonic, FireRedTTS 3, the Pocket TTS language variants, and Zonos3.
+      For a backend that needs explicit weights, use `--crispasr-model /path/to/model.gguf`
+      and, where needed, `--crispasr-codec /path/to/codec.gguf`. Use `--crispasr-language`
+      to set the language and `--accept-license` to acknowledge a restricted model license.
   - Microsoft Edge TTS (cloud-based, requires `edge-tts`)
   - Coqui TTS (XTTS v2, VITS, etc.)
   - Piper (local ONNX, requires `piper-tts`)
@@ -112,7 +116,7 @@ crisptts_project/
 ├── decoder.py                  # User-provided decoder for Orpheus models (if used)
 ├── handlers/                   # Package for individual TTS engine handlers
 │   ├── __init__.py             # Makes 'handlers' a package, exports handler functions
-│   ├── crispasr_handler.py     # CrispASR native C++ TTS (10 backends)
+│   ├── crispasr_handler.py     # CrispASR native C++ TTS
 │   ├── edge_handler.py         # Edge TTS cloud service handler
 │   ├── piper_handler.py        # Piper TTS (ONNX) handler
 │   ├── orpheus_gguf_handler.py # Local Orpheus GGUF model handler
@@ -484,7 +488,7 @@ python main.py --model-id orpheus_ollama --input-text "Hallo Ollama" --ollama-ap
 
 Refer to the output of `python main.py --list-models` for the currently configured models and their notes. The script supports integration with:
 
-- CrispASR native C++ (16 backends: Kokoro, Orpheus, Qwen3-TTS, Chatterbox, VibeVoice, IndexTTS, VoxCPM2, F5-TTS, MeloTTS, Piper, BananaMind, Dots.TTS, CosyVoice3, CSM/Sesame, OmniVoice, MOSS-TTS-Local)
+- CrispASR native C++ synthesis (see `--list-models --check` for the installed binary's capabilities)
 - Microsoft Edge TTS
 - Piper TTS
 - Orpheus GGUF (via llama-cpp-python)

@@ -180,7 +180,7 @@ class TTSRequestHandler(BaseHTTPRequestHandler):
         voice = body.get("voice")
         response_format = body.get("response_format", "wav")
         speed = body.get("speed", 1.0)
-        i_have_rights = body.get("i_have_rights", False)
+        i_have_rights = body.get("i_have_rights") is True
         disclosure_lang = body.get("disclosure_lang")
         speaker_identity = body.get("speaker_identity")
 
@@ -304,6 +304,9 @@ class TTSRequestHandler(BaseHTTPRequestHandler):
                 return
         except ImportError:
             pass
+
+        if handler_key == "crispasr":
+            model_config["_cli_i_have_rights"] = i_have_rights
 
         # Apply speed
         if speed and speed != 1.0:

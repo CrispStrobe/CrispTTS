@@ -1,25 +1,18 @@
 # CrispTTS/handlers/crispasr_handler.py
-"""CrispASR TTS handler — access 16 C++ TTS engines via the crispasr binary.
-
-Supported engines: kokoro, orpheus, qwen3-tts, chatterbox, vibevoice-tts,
-indextts, voxcpm2-tts, f5-tts, melotts, piper, bananamind-tts, dots-tts,
-cosyvoice3-tts, csm-tts, omnivoice, moss-tts-local. Each runs as native
-C++ inference through ggml, offering fast synthesis without Python ML deps.
-
-The binary automatically embeds a spread-spectrum watermark into all TTS
-output — no additional watermarking needed on the Python side for these
-backends.
+"""Run the native CrispASR speech synthesis engines through the CLI.
 
 Requires the crispasr binary on PATH, at CRISPASR_EXECUTABLE, or at
 a common build location. Auto-downloads if not found.
 """
 
+import hashlib
 import json
 import logging
 import os
 import platform
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 
@@ -27,7 +20,15 @@ from utils import play_audio
 
 logger = logging.getLogger("CrispTTS.handlers.crispasr")
 
-_GITHUB_RELEASE_URL = "https://github.com/CrispStrobe/CrispASR/releases/latest/download"
+_CRISPASR_RELEASE = "v0.8.57"
+_GITHUB_RELEASE_URL = f"https://github.com/CrispStrobe/CrispASR/releases/download/{_CRISPASR_RELEASE}"
+_RELEASE_SHA256 = {
+    "crispasr-linux-arm64.tar.gz": "d4fd9a8e3dc8e3e7901ae8c456fe04681b4c2185f70285692902b7e22c31cb22",
+    "crispasr-linux-x86_64.tar.gz": "fbe7f34ce647eb0c76e020bc2295c37d17ae8f166a3a9f009c16877aaec838d4",
+    "crispasr-macos-arm64.tar.gz": "b66466005a270ed7b1a2cb43c98e8815d6de74fbe0e9f4b735dc7a102494e02a",
+    "crispasr-macos-x86_64.tar.gz": "28702f6b1f13306506a534049d7ee792fabd0ee6bef3f0e90860af4d9dd28759",
+    "crispasr-windows-x86_64-cpu.zip": "08beddf6eb2fed9e4c099211945e0ddb591c16b8825edee46b664a2b2d04807e",
+}
 _CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "crisptts", "crispasr")
 _SYNTHESIS_SEMAPHORE = threading.Semaphore(4)  # Limit concurrent streaming synthesis threads
 
@@ -54,10 +55,11 @@ def _find_crispasr():
     for sibling in ["whisper.cpp", "CrispASR"]:
         candidates.append(os.path.join(repo_root, "..", sibling, "build", "bin", "crispasr"))
 
-    exe_name = "crispasr.exe" if os.name == "nt" else "crispasr"
-    candidates.append(os.path.join(_CACHE_DIR, exe_name))
-    for sub in ("crispasr-linux-x86_64", "crispasr-macos", "crispasr-windows-x86_64"):
-        candidates.append(os.path.join(_CACHE_DIR, sub, exe_name))
+    asset = _release_asset()
+    if asset:
+        cached = _cached_executable(os.path.join(_CACHE_DIR, _CRISPASR_RELEASE, asset))
+        if cached:
+            candidates.append(cached)
 
     for c in candidates:
         if c == "crispasr":
@@ -72,106 +74,90 @@ def _find_crispasr():
     return _download_crispasr()
 
 
+def _release_asset():
+    system = platform.system().lower()
+    machine = platform.machine().lower()
+    if system == "linux":
+        if machine in ("aarch64", "arm64"):
+            return "crispasr-linux-arm64.tar.gz"
+        if machine in ("x86_64", "amd64"):
+            return "crispasr-linux-x86_64.tar.gz"
+    elif system == "darwin":
+        if machine in ("arm64", "aarch64"):
+            return "crispasr-macos-arm64.tar.gz"
+        if machine == "x86_64":
+            return "crispasr-macos-x86_64.tar.gz"
+    elif system == "windows" and machine in ("amd64", "x86_64"):
+        return "crispasr-windows-x86_64-cpu.zip"
+    return None
+
+
+def _cached_executable(directory):
+    exe_name = "crispasr.exe" if os.name == "nt" else "crispasr"
+    for root, _, files in os.walk(directory):
+        if exe_name in files:
+            candidate = os.path.join(root, exe_name)
+            if os.access(candidate, os.X_OK):
+                return candidate
+    return None
+
+
 def _download_crispasr():
-    """Download the latest CrispASR release."""
+    """Install the supported CrispASR release in a platform-specific cache."""
     import tarfile
     import urllib.request
     import zipfile
 
-    system = platform.system().lower()
-    machine = platform.machine().lower()
-
-    if system == "linux" and machine in ("x86_64", "amd64"):
-        asset = "crispasr-linux-x86_64.tar.gz"
-    elif system == "darwin":
-        asset = "crispasr-macos.tar.gz"
-    elif system == "windows":
-        asset = "crispasr-windows-x86_64.zip"
-    else:
-        logger.warning("No pre-built CrispASR binary for %s/%s", system, machine)
+    asset = _release_asset()
+    if not asset:
+        logger.warning("No pre-built CrispASR binary for %s/%s", platform.system(), platform.machine())
         return None
 
-    os.makedirs(_CACHE_DIR, exist_ok=True)
-    exe_name = "crispasr.exe" if system == "windows" else "crispasr"
-    cached_exe = os.path.join(_CACHE_DIR, exe_name)
+    cache = os.path.join(_CACHE_DIR, _CRISPASR_RELEASE, asset)
+    if cached := _cached_executable(cache):
+        return cached
 
-    if os.path.isfile(cached_exe) and os.access(cached_exe, os.X_OK):
-        return cached_exe
-
+    os.makedirs(os.path.dirname(cache), exist_ok=True)
     url = f"{_GITHUB_RELEASE_URL}/{asset}"
-    archive_path = os.path.join(_CACHE_DIR, asset)
     logger.info("Downloading CrispASR from %s", url)
-
     try:
-        urllib.request.urlretrieve(url, archive_path)  # noqa: S310
-    except Exception as e:
-        logger.warning("Failed to download CrispASR: %s", e)
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(cache)) as temporary:
+            archive = os.path.join(temporary, asset)
+            urllib.request.urlretrieve(url, archive)  # noqa: S310
+            checksum = hashlib.sha256()
+            with open(archive, "rb") as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    checksum.update(block)
+            if checksum.hexdigest() != _RELEASE_SHA256[asset]:
+                raise ValueError(f"CrispASR release checksum mismatch for {asset}")
+            unpacked = os.path.join(temporary, "unpacked")
+            if asset.endswith(".tar.gz"):
+                with tarfile.open(archive, "r:gz") as source:
+                    if hasattr(tarfile, "data_filter"):
+                        source.extractall(unpacked, filter="data")
+                    else:
+                        # The pinned archive was verified above.
+                        source.extractall(unpacked)  # nosec B202  # noqa: S202
+            else:
+                with zipfile.ZipFile(archive) as source:
+                    source.extractall(unpacked)  # noqa: S202
+            if not _cached_executable(unpacked):
+                raise ValueError("CrispASR executable missing from release archive")
+            try:
+                os.rename(unpacked, cache)
+            except OSError:
+                if not _cached_executable(cache):
+                    raise
+    except (OSError, ValueError, tarfile.TarError, zipfile.BadZipFile) as exc:
+        logger.warning("Failed to install CrispASR: %s", exc)
         return None
-
-    try:
-        if asset.endswith(".tar.gz"):
-            with tarfile.open(archive_path, "r:gz") as tf:
-                tf.extractall(_CACHE_DIR, filter="data")  # nosec B202
-        elif asset.endswith(".zip"):
-            with zipfile.ZipFile(archive_path, "r") as zf:
-                for member in zf.namelist():
-                    if os.path.isabs(member) or ".." in member.split("/"):
-                        raise ValueError(f"Unsafe zip member: {member}")
-                zf.extractall(_CACHE_DIR)  # noqa: S202
-    except Exception as e:
-        logger.warning("Failed to extract CrispASR: %s", e)
-        return None
-    finally:
-        if os.path.isfile(archive_path):
-            os.remove(archive_path)
-
-    for root, _dirs, files in os.walk(_CACHE_DIR):
-        for f in files:
-            if f == exe_name:
-                path = os.path.join(root, f)
-                if system != "windows":
-                    os.chmod(path, 0o755)  # noqa: S103
-                return path
-
-    return None
+    return _cached_executable(cache)
 
 
-def synthesize_with_crispasr(
-    crisptts_model_config: dict,
-    text: str,
-    voice_id_or_path_override: str | None,
-    model_params_override: str | None,
-    output_file_str: str | None,
-    play_direct: bool,
-):
-    """Synthesize audio using CrispASR's native C++ TTS engines.
-
-    Supported backends: kokoro, orpheus, qwen3-tts, chatterbox,
-    vibevoice-tts, indextts, voxcpm2-tts, f5-tts, melotts, piper,
-    bananamind-tts, dots-tts, cosyvoice3-tts, csm-tts, omnivoice,
-    moss-tts-local.
-    """
-    model_id = crisptts_model_config.get("crisptts_model_id", "crispasr_unknown")
+def _synthesis_command(exe, crisptts_model_config, text, voice_id_or_path_override,
+                       model_params_override, output_path):
     backend = crisptts_model_config.get("crispasr_backend")
-    logger.info("CrispASR TTS: Starting synthesis for '%s' (backend: %s)", model_id, backend)
-
-    exe = _find_crispasr()
-    if not exe:
-        logger.error(
-            "CrispASR binary not found. Set CRISPASR_EXECUTABLE, install from "
-            "https://github.com/CrispStrobe/CrispASR, or place on PATH."
-        )
-        return
-
-    # Model path — "auto" triggers auto-download from CrispASR registry
     model_path = crisptts_model_config.get("crispasr_model_path", "auto")
-
-    # Output file
-    output_path = output_file_str or "crispasr_tts_output.wav"
-    if not output_path.endswith(".wav"):
-        output_path += ".wav"
-
-    # Build command
     cmd = [
         exe,
         "-m", model_path,
@@ -186,12 +172,12 @@ def synthesize_with_crispasr(
 
     # Voice
     voice = voice_id_or_path_override or crisptts_model_config.get("default_voice_id")
+    # Kokoro's CLI takes a voice pack path. Omitting the named presets below
+    # lets CrispASR select its bundled default or language-specific fallback.
+    if backend == "kokoro" and voice in ("af_heart", "df_victoria") and not os.path.isfile(voice):
+        voice = None
     if voice:
-        if os.path.isfile(voice):
-            cmd.extend(["--voice", voice])
-        else:
-            # Could be a speaker name (orpheus) or voice pack name
-            cmd.extend(["--voice", voice])
+        cmd.extend(["--voice", voice])
 
     # Codec / companion model
     codec_model = crisptts_model_config.get("crispasr_codec_model")
@@ -210,8 +196,13 @@ def synthesize_with_crispasr(
 
     # Language
     language = crisptts_model_config.get("language")
-    if language:
+    if language and language != "multilingual":
         cmd.extend(["-l", language])
+
+    if crisptts_model_config.get("_cli_i_have_rights") is True:
+        cmd.append("--i-have-rights")
+    if license_tag := crisptts_model_config.get("crispasr_accept_license"):
+        cmd.extend(["--accept-license", license_tag])
 
     # --- CLI-injected synthesis flags (from main.py) ---
     cli_speed = crisptts_model_config.get("_cli_speech_speed")
@@ -273,6 +264,37 @@ def synthesize_with_crispasr(
             if key in params:
                 cmd.extend([flag, str(params[key])])
 
+    return cmd
+
+
+def synthesize_with_crispasr(
+    crisptts_model_config: dict,
+    text: str,
+    voice_id_or_path_override: str | None,
+    model_params_override: str | None,
+    output_file_str: str | None,
+    play_direct: bool,
+):
+    """Synthesize audio using CrispASR's native TTS engines."""
+    model_id = crisptts_model_config.get("crisptts_model_id", "crispasr_unknown")
+    backend = crisptts_model_config.get("crispasr_backend")
+    logger.info("CrispASR TTS: Starting synthesis for '%s' (backend: %s)", model_id, backend)
+
+    exe = _find_crispasr()
+    if not exe:
+        logger.error(
+            "CrispASR binary not found. Set CRISPASR_EXECUTABLE, install from "
+            "https://github.com/CrispStrobe/CrispASR, or place on PATH."
+        )
+        return
+
+    output_path = output_file_str or "crispasr_tts_output.wav"
+    if not output_path.endswith(".wav"):
+        output_path += ".wav"
+    cmd = _synthesis_command(
+        exe, crisptts_model_config, text, voice_id_or_path_override, model_params_override, output_path
+    )
+
     logger.info("CrispASR TTS: Running: %s", " ".join(cmd))
 
     t0 = time.time()
@@ -327,7 +349,6 @@ def synthesize_with_crispasr_streaming(
     is unavailable.
     """
     import struct
-    import tempfile
     import threading
 
     try:
@@ -353,31 +374,13 @@ def synthesize_with_crispasr_streaming(
         logger.error("CrispASR binary not found.")
         return
 
-    model_path = crisptts_model_config.get("crispasr_model_path", "auto")
-
     # Use temp file for output, will stream-read it
     fd, tmp_wav = tempfile.mkstemp(suffix=".wav")
     os.close(fd)
 
-    cmd = [
-        exe, "-m", model_path,
-        "--tts", text,
-        "--tts-output", tmp_wav,
-        "-t", str(min(os.cpu_count() or 4, 8)),
-        "--auto-download",
-    ]
-
-    if backend:
-        cmd.extend(["--backend", backend])
-    voice = voice_id_or_path_override or crisptts_model_config.get("default_voice_id")
-    if voice:
-        cmd.extend(["--voice", voice])
-    codec_model = crisptts_model_config.get("crispasr_codec_model")
-    if codec_model:
-        cmd.extend(["--codec-model", codec_model])
-    language = crisptts_model_config.get("language")
-    if language:
-        cmd.extend(["-l", language])
+    cmd = _synthesis_command(
+        exe, crisptts_model_config, text, voice_id_or_path_override, model_params_override, tmp_wav
+    )
 
     logger.info("CrispASR TTS (streaming): Running: %s", " ".join(cmd))
 

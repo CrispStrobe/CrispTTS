@@ -159,6 +159,14 @@ class TestCrispASRHandler(unittest.TestCase):
         self.assertIn("kokoro", cmd)
         self.assertIn("--auto-download", cmd)
 
+    def test_kokoro_default_lets_native_engine_pick_the_gguf(self):
+        from config import GERMAN_TTS_MODELS
+        from handlers.crispasr_handler import _synthesis_command
+
+        config = GERMAN_TTS_MODELS["crispasr_kokoro"]
+        cmd = _synthesis_command("crispasr", config, "Example", None, None, "test.wav")
+        self.assertNotIn("--voice", cmd)
+
     @patch("handlers.crispasr_handler.subprocess.run")
     def test_synthesize_with_voice_override(self, mock_run):
         mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")

@@ -1024,3 +1024,45 @@ GERMAN_TTS_MODELS = {
     },
 
 }
+
+
+# CrispASR v0.8.57 --list-backends-json, filtered by the TTS capability.
+# The hand-configured presets above keep their established IDs and defaults.
+_CRISPASR_TTS_BACKENDS = (
+    "arktts", "audio8-tts", "bananamind-tts", "bark", "bark-tts", "bt2-tts", "chatterbox",
+    "chatterbox-finnish-nano", "chatterbox-nano", "chatterbox-turbo", "confucius4-tts",
+    "cosyvoice3-tts", "cosyvoice3-tts-rl", "csm", "csm-tts", "dia", "dia-tts", "dots-tts",
+    "f5-tts", "fastpitch", "fireredtts3", "indextts", "irodori-tts",
+    "kartoffel-orpheus-de-natural", "kartoffel-orpheus-de-synthetic", "kartoffelbox-turbo",
+    "kokoro", "kugelaudio", "lahgtna-chatterbox", "lex-au-orpheus-de", "lfm2-audio", "melotts",
+    "mini-omni2", "miotts", "moss-tts", "moss-tts-local", "omnivoice", "omnivoice-singing",
+    "orpheus", "outetts", "parler-tts", "piper", "pocket-tts", "pocket-tts-de", "pocket-tts-es",
+    "pocket-tts-fr", "pocket-tts-it", "pocket-tts-pt", "qwen3-tts", "qwen3-tts-1.7b-base",
+    "qwen3-tts-1.7b-customvoice", "qwen3-tts-1.7b-voicedesign", "qwen3-tts-customvoice", "raon",
+    "sesame", "speecht5", "supertonic", "supertonic-tts", "tada", "tada-1b", "tada-3b-ml",
+    "tada-tts-1b", "vibevoice", "vibevoice-1.5b", "vibevoice-bitnet", "voxcpm2-tts",
+    "voxtral-tts", "zonos", "zonos-tts", "zonos3", "zonos3-mini",
+)
+_CRISPASR_VOICE_CLONING_BACKENDS = {
+    "bark", "bark-tts", "bt2-tts", "chatterbox", "chatterbox-finnish-nano", "chatterbox-nano",
+    "chatterbox-turbo", "confucius4-tts", "cosyvoice3-tts", "cosyvoice3-tts-rl", "dots-tts",
+    "f5-tts", "indextts", "irodori-tts", "kartoffelbox-turbo", "lahgtna-chatterbox", "moss-tts",
+    "moss-tts-local", "omnivoice", "omnivoice-singing", "outetts", "pocket-tts", "pocket-tts-de",
+    "pocket-tts-es", "pocket-tts-fr", "pocket-tts-it", "pocket-tts-pt", "qwen3-tts",
+    "qwen3-tts-1.7b-base", "raon", "tada", "tada-1b", "tada-3b-ml", "tada-tts-1b",
+    "vibevoice-1.5b", "voxcpm2-tts",
+}
+_configured_backends = {cfg.get("crispasr_backend") for cfg in GERMAN_TTS_MODELS.values()}
+for _backend in _CRISPASR_TTS_BACKENDS:
+    if _backend not in _configured_backends:
+        _model_id = f"crispasr_{_backend.replace('-', '_').replace('.', '_')}"
+        GERMAN_TTS_MODELS[_model_id] = {
+            "crisptts_model_id": _model_id,
+            "handler_function_key": "crispasr",
+            "crispasr_backend": _backend,
+            "crispasr_model_path": "auto",
+            "voice_cloning": _backend in _CRISPASR_VOICE_CLONING_BACKENDS,
+            "default_voice_id": None,
+            "available_voices": [],
+            "notes": f"CrispASR {_backend}. Use a local model for engines without a registered default.",
+        }

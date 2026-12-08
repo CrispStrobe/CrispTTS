@@ -3,6 +3,7 @@
 # Main Command-Line Interface for the Text-to-Speech Synthesizer (Modularized with Overrides)
 
 import argparse
+import json
 import logging
 import os
 import sys
@@ -146,6 +147,16 @@ def _load_handlers_if_needed():
 
 def _apply_cli_overrides_to_config(model_config_dict, model_id_key, cli_args):
     config_to_modify = model_config_dict.copy()
+    if config_to_modify.get("handler_function_key") == "crispasr":
+        for option, field in (
+            ("crispasr_model", "crispasr_model_path"),
+            ("crispasr_codec", "crispasr_codec_model"),
+            ("crispasr_language", "language"),
+            ("accept_license", "crispasr_accept_license"),
+        ):
+            if value := getattr(cli_args, option, None):
+                config_to_modify[field] = value
+        config_to_modify["_cli_i_have_rights"] = getattr(cli_args, "i_have_rights", False)
     if cli_args.override_main_model_repo:
         repo_override = cli_args.override_main_model_repo
         updated = False
@@ -1214,40 +1225,34 @@ def run_synthesis(args):
         logger.error(f"No synthesis handler function found for model ID: {args.model_id} (handler key: {handler_key})")
 
 def _probe_crispasr_backends(models_dict):
-    """Probe CrispASR backends to check which models are available."""
+    """Report compiled TTS support without downloading model weights."""
+    import subprocess
+
     from handlers.crispasr_handler import _find_crispasr
+
     exe = _find_crispasr()
     if not exe:
         print("\n[Check] CrispASR binary not found — cannot probe backends.")
         return
 
     print(f"\n[Check] Probing CrispASR backends (binary: {exe})...")
-    crispasr_models = {
-        mid: cfg for mid, cfg in models_dict.items()
-        if cfg.get("handler_function_key") == "crispasr"
-    }
-    for mid, cfg in crispasr_models.items():
-        backend = cfg.get("crispasr_backend", "?")
-        model_path = cfg.get("crispasr_model_path", "auto")
-        try:
-            import subprocess
-            result = subprocess.run(  # noqa: S603
-                [exe, "-m", model_path, "--backend", backend,
-                 "--auto-download", "--dry-run"],
-                capture_output=True, text=True, timeout=10,
-            )
-            if result.returncode == 0:
-                print(f"  {mid:40s} [{backend:20s}]  READY")
-            else:
-                # Check if model just needs downloading
-                if "downloading" in (result.stderr or "").lower() or "resolving" in (result.stderr or "").lower():
-                    print(f"  {mid:40s} [{backend:20s}]  NEEDS DOWNLOAD")
-                else:
-                    print(f"  {mid:40s} [{backend:20s}]  UNAVAILABLE")
-        except subprocess.TimeoutExpired:
-            print(f"  {mid:40s} [{backend:20s}]  TIMEOUT")
-        except Exception:
-            print(f"  {mid:40s} [{backend:20s}]  ERROR")
+    try:
+        result = subprocess.run(  # noqa: S603
+            [exe, "--list-backends-json"], capture_output=True, text=True, timeout=10, check=True
+        )
+        available = {
+            entry["name"] for entry in json.loads(result.stdout)["backends"]
+            if "tts" in entry["caps"]
+        }
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        print(f"  Cannot read CrispASR backend capabilities: {exc}")
+        return
+    for model_id, cfg in models_dict.items():
+        if cfg.get("handler_function_key") != "crispasr":
+            continue
+        backend = cfg["crispasr_backend"]
+        status = "COMPILED" if backend in available else "UNAVAILABLE"
+        print(f"  {model_id:40s} [{backend:20s}]  {status}")
 
 
 def _validate_config():
@@ -1379,6 +1384,14 @@ def main_cli_entrypoint():
 
     # CrispASR integration options
     crispasr_group = parser.add_argument_group(title="CrispASR Integration")
+    crispasr_group.add_argument("--crispasr-model", metavar="MODEL",
+        help="Native model file or CrispASR registry name (default: model preset).")
+    crispasr_group.add_argument("--crispasr-codec", metavar="MODEL",
+        help="Native codec companion model file or registry name.")
+    crispasr_group.add_argument("--crispasr-language", metavar="LANG",
+        help="Language code for CrispASR synthesis.")
+    crispasr_group.add_argument("--accept-license", metavar="LICENSE",
+        help="Explicitly accept a restricted CrispASR model license.")
     crispasr_group.add_argument("--verify", action="store_true",
         help="Run ASR on TTS output for roundtrip quality verification (requires crispasr binary).")
     crispasr_group.add_argument("--verify-backend", type=str, default="parakeet",
@@ -1446,13 +1459,13 @@ def main_cli_entrypoint():
 
     # --- Resolve --backend shortcut to --model-id ---
     if getattr(args, 'backend', None) and not args.model_id:
-        backend_name = args.backend.replace("-", "_")
+        backend_name = args.backend.replace("-", "_").replace(".", "_")
         candidate = f"crispasr_{backend_name}"
         if candidate in GERMAN_TTS_MODELS:
             args.model_id = candidate
         else:
             # Try with original name (e.g. "dots-tts" → "crispasr_dots_tts")
-            candidate2 = f"crispasr_{args.backend.replace('-', '_')}_tts"
+            candidate2 = f"crispasr_{backend_name}_tts"
             if candidate2 in GERMAN_TTS_MODELS:
                 args.model_id = candidate2
             else:
