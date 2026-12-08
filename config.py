@@ -1062,6 +1062,8 @@ for _backend in _CRISPASR_TTS_BACKENDS:
             "crispasr_backend": _backend,
             "crispasr_model_path": "auto",
             "voice_cloning": _backend in _CRISPASR_VOICE_CLONING_BACKENDS,
+            "speaker_identity": "unknown",
+            "language": "auto",
             "default_voice_id": None,
             "available_voices": [],
             "notes": f"CrispASR {_backend}. Use a local model for engines without a registered default.",
