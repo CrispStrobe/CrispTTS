@@ -505,14 +505,12 @@ class TestCLIArgParsing(unittest.TestCase):
 
     def test_argparser_has_verify_flag(self):
         """The --verify flag should be in the parser."""
-        import inspect
-
-        from main import main_cli_entrypoint
-        source = inspect.getsource(main_cli_entrypoint)
-        self.assertIn("--verify", source)
-        self.assertIn("--translate", source)
-        self.assertIn("--translate-from", source)
-        self.assertIn("--translate-to", source)
+        from main import build_parser
+        args = build_parser().parse_args(["--verify", "--translate", "--translate-from", "en"])
+        self.assertTrue(args.verify)
+        self.assertTrue(args.translate)
+        self.assertEqual(args.translate_from, "en")
+        self.assertEqual(args.translate_to, "de")
 
 
 class TestNewCrispASRBackendConfigs(unittest.TestCase):
@@ -899,3 +897,95 @@ class TestTtsStream(unittest.TestCase):
                                      stream=True)
         self.assertIn("--tts-stream", cmd)
         self.assertNotIn("--tts-output", cmd)
+
+
+class TestVoiceCloningHelpers(unittest.TestCase):
+    def _fake_crispasr(self, directory, body):
+        import stat
+        import sys
+
+        path = os.path.join(directory, "crispasr")
+        with open(path, "w") as f:
+            f.write(f"#!{sys.executable}\nimport os, shutil, sys\nargs = sys.argv[1:]\n{body}\n")
+        os.chmod(path, os.stat(path).st_mode | stat.S_IEXEC)
+        return path
+
+    ISOLATOR = (
+        "assert args[:2] == ['--separate', '--backend'] and 'voice-isolator' in args\n"
+        "src = args[args.index('-f') + 1]\n"
+        "out = args[args.index('--sep-output-dir') + 1]\n"
+        "stem = os.path.splitext(os.path.basename(src))[0]\n"
+        "shutil.copyfile(src, os.path.join(out, stem + '_voice.wav'))\n"
+    )
+
+    @unittest.skipIf(os.name == "nt", "shebang scripts")
+    def test_clean_reference_returns_the_voice_stem_inside_workdir(self):
+        import tempfile
+
+        from handlers.crispasr_handler import _clean_reference
+
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as workdir:
+            exe = self._fake_crispasr(tmp, self.ISOLATOR)
+            ref = os.path.join(tmp, "speaker.wav")
+            with open(ref, "wb") as f:
+                f.write(b"RIFF-reference")
+            cleaned = _clean_reference(exe, ref, workdir)
+            self.assertEqual(os.path.dirname(cleaned), workdir)
+            with open(cleaned, "rb") as f:
+                self.assertEqual(f.read(), b"RIFF-reference")
+
+    @unittest.skipIf(os.name == "nt", "shebang scripts")
+    def test_clean_reference_failure_keeps_the_original(self):
+        import tempfile
+
+        from handlers.crispasr_handler import _clean_reference
+
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as workdir:
+            exe = self._fake_crispasr(tmp, "sys.exit(2)")
+            ref = os.path.join(tmp, "speaker.wav")
+            open(ref, "wb").close()
+            self.assertIsNone(_clean_reference(exe, ref, workdir))
+
+    def test_prepared_voice_cleans_only_when_asked(self):
+        import tempfile
+
+        from handlers.crispasr_handler import _prepared_voice
+
+        with tempfile.NamedTemporaryFile(suffix=".wav") as ref, \
+                patch("handlers.crispasr_handler._clean_reference", return_value="/w/clean.wav") as clean:
+            self.assertEqual(_prepared_voice("crispasr", {}, ref.name, "/w"), ref.name)
+            clean.assert_not_called()
+            self.assertEqual(_prepared_voice("crispasr", {"_cli_clean_reference": True}, ref.name, "/w"),
+                             "/w/clean.wav")
+            # Preset voices and voice packs are not recordings to clean.
+            self.assertEqual(_prepared_voice("crispasr", {"_cli_clean_reference": True}, "af_heart", "/w"),
+                             "af_heart")
+
+    def _voice_pack_args(self, **overrides):
+        import argparse
+
+        base = dict(german_voice_id=None, ref_text="Hallo zusammen", i_have_rights=True,
+                    make_voice_pack="pack.gguf", crispasr_language="de", tts_language=None,
+                    accept_license="llama3.2")
+        base.update(overrides)
+        return argparse.Namespace(**base)
+
+    def test_voice_pack_requires_consent_and_transcript(self):
+        import tempfile
+
+        from main import _make_voice_pack
+
+        with tempfile.NamedTemporaryFile(suffix=".wav") as ref, \
+                patch("handlers.crispasr_handler.make_voice_pack") as build, \
+                patch("watermark.log_consent_attestation") as consent:
+            self.assertFalse(_make_voice_pack(self._voice_pack_args(german_voice_id=ref.name, i_have_rights=False)))
+            self.assertFalse(_make_voice_pack(self._voice_pack_args(german_voice_id=ref.name, ref_text=None)))
+            self.assertFalse(_make_voice_pack(self._voice_pack_args(german_voice_id="af_heart")))
+            build.assert_not_called()
+            consent.assert_not_called()
+
+            build.return_value = True
+            self.assertTrue(_make_voice_pack(self._voice_pack_args(german_voice_id=ref.name)))
+            consent.assert_called_once()
+            build.assert_called_once_with(ref.name, "Hallo zusammen", "pack.gguf",
+                                          language="de", accept_license="llama3.2")

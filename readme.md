@@ -284,7 +284,14 @@ python main.py --backend kokoro --input-text "Hello" --output-file out.wav
 | `--stream` | off | Play each sentence as soon as it is synthesized (CrispASR backends, needs `sounddevice`); `--output-file` still gets the whole, marked recording |
 | `--ref-text TEXT` | — | Transcript of reference voice audio for inline voice cloning (TADA, dots-tts) |
 | `--no-spoken-disclaimer` | off | Skip the AI-disclosure spoken prefix on voice-cloned audio |
-| `--lexicon TSV_PATH` | — | Custom word→phoneme TSV file for CrispASR pronunciation (passed as `--g2p-dict`) |
+| `--lexicon TSV_PATH\|NAME` | — | Custom word→phoneme TSV file, or built-in G2P dictionary `olaph` / `open-dict` (CrispASR `--g2p-dict`) |
+| `--tts-phonemes IPA` | — | Speak these IPA phonemes verbatim, skipping G2P (kokoro) |
+| `--pad-silence-ms MS` | `0` | Prepend MS ms of silence to the output |
+| `--tts-duration SECONDS` | estimate | Exact output length (omnivoice) |
+| `--reference-language LANG` | — | Language of the voice-cloning reference clip, for cross-lingual cloning |
+| `--ref-asr BACKEND` | `whisper` | ASR used to transcribe a reference clip when `--ref-text` is omitted |
+| `--crispasr-hf-repo OWNER/REPO:FILE` | — | Use any GGUF from Hugging Face instead of the backend default |
+| `--crispasr-cache-dir DIR` | `~/.cache/crispasr` | Where CrispASR keeps downloaded models |
 | `--batch` | off | Split input at blank lines, produce numbered output files |
 | `--jobs N` | `1` | Concurrent synthesis jobs for `--batch` mode |
 | `--normalize` | off | Peak-normalize output audio to -3 dB |
@@ -309,6 +316,8 @@ python main.py --backend kokoro --input-text "Hello" --output-file out.wav
 | `--accept-marking-responsibility` | off | Required for any provenance opt-out; logged as `[MARKING]` |
 | `--watermark-model PATH` | — | Path to AudioSeal GGUF model for neural watermarking |
 | `--i-have-rights` | off | Consent attestation for voice-cloning models (required) |
+| `--clean-reference` | off | Isolate the voice in a reference WAV before cloning (CrispASR voice isolator) |
+| `--make-voice-pack OUT.gguf` | — | Build a reusable TADA voice pack from `--german-voice-id` + `--ref-text` (needs `--i-have-rights`) |
 | `--disclosure-lang LANG` | model's language | Language of the spoken AI disclosure on cloned audio |
 | `--list-disclosure-langs` | — | List the languages the spoken disclosure is available in |
 | `--consent-log-prune` | — | Drop consent audit entries past the retention window |
@@ -447,6 +456,21 @@ curl -X POST http://localhost:8880/v1/audio/speech \
   -H "Content-Type: application/json" \
   -d '{"model":"crispasr_f5_tts","input":"Hallo","voice":"ref.wav","i_have_rights":true}' \
   --output cloned.wav
+```
+
+**Cleaner references and reusable voice packs (CrispASR):**
+```bash
+# Strip background noise/music from the reference first (voice isolator, ~114 MB).
+# The cleaned copy exists only for the duration of the call.
+python main.py --model-id crispasr_f5_tts --i-have-rights --clean-reference \
+  --german-voice-id noisy_ref.wav --input-text "Hallo" --output-file cloned.wav
+
+# Build a TADA voice pack once (encoder + aligner, ~700 MB, Llama 3.2 licence)...
+python main.py --make-voice-pack speaker.gguf --german-voice-id ref.wav \
+  --ref-text "Transcript of ref.wav" --crispasr-language de --i-have-rights --accept-license llama3.2
+# ...then synthesize from it without the recording
+python main.py --model-id crispasr_tada --i-have-rights --german-voice-id speaker.gguf \
+  --input-text "Hallo" --output-file tada.wav
 ```
 
 **SSML-lite markup:**

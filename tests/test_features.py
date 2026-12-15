@@ -572,3 +572,41 @@ class TestLiveCrispASR(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCrispASROptionsEndToEnd(unittest.TestCase):
+    """main.py's real parser → config overrides → crispasr command line."""
+
+    def _cmd(self, argv):
+        from config import GERMAN_TTS_MODELS
+        from handlers.crispasr_handler import _synthesis_command
+        from main import _apply_cli_overrides_to_config, build_parser
+
+        args = build_parser().parse_args(["--model-id", "crispasr_kokoro", "--input-text", "Hallo", *argv])
+        config = _apply_cli_overrides_to_config(GERMAN_TTS_MODELS["crispasr_kokoro"], "crispasr_kokoro", args)
+        with patch("handlers.crispasr_handler._supported_options", return_value=None):
+            return _synthesis_command("crispasr", config, "Hallo", None, None, "out.wav")
+
+    def _value(self, cmd, flag):
+        return cmd[cmd.index(flag) + 1]
+
+    def test_new_options_reach_crispasr(self):
+        cmd = self._cmd([
+            "--tts-phonemes", "haˈloː", "--pad-silence-ms", "250", "--tts-duration", "3.5",
+            "--reference-language", "en", "--ref-asr", "parakeet",
+            "--crispasr-hf-repo", "cstr/kokoro-82m-GGUF:kokoro-82m-q8_0.gguf",
+            "--crispasr-cache-dir", "/models",
+        ])
+        self.assertEqual(self._value(cmd, "--tts-phonemes"), "haˈloː")
+        self.assertEqual(self._value(cmd, "--tts-pad-silence-ms"), "250")
+        self.assertEqual(self._value(cmd, "--tts-duration"), "3.5")
+        self.assertEqual(self._value(cmd, "-sl"), "en")
+        self.assertEqual(self._value(cmd, "--ref-asr"), "parakeet")
+        self.assertEqual(self._value(cmd, "--hf-repo"), "cstr/kokoro-82m-GGUF:kokoro-82m-q8_0.gguf")
+        self.assertEqual(self._value(cmd, "--cache-dir"), "/models")
+
+    def test_defaults_add_nothing(self):
+        cmd = self._cmd([])
+        for flag in ("--tts-phonemes", "--tts-pad-silence-ms", "--tts-duration", "-sl", "--ref-asr",
+                     "--hf-repo", "--cache-dir"):
+            self.assertNotIn(flag, cmd)

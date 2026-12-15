@@ -153,6 +153,13 @@ def _apply_cli_overrides_to_config(model_config_dict, model_id_key, cli_args):
             ("crispasr_codec", "crispasr_codec_model"),
             ("crispasr_language", "language"),
             ("accept_license", "crispasr_accept_license"),
+            ("tts_phonemes", "crispasr_phonemes"),
+            ("pad_silence_ms", "crispasr_pad_silence_ms"),
+            ("tts_duration", "crispasr_duration"),
+            ("reference_language", "crispasr_reference_language"),
+            ("ref_asr", "crispasr_ref_asr"),
+            ("crispasr_hf_repo", "crispasr_hf_repo"),
+            ("crispasr_cache_dir", "crispasr_cache_dir"),
         ):
             if value := getattr(cli_args, option, None):
                 config_to_modify[field] = value
@@ -920,6 +927,8 @@ def run_synthesis(args):
         current_config_for_handler["_cli_no_spoken_disclaimer"] = True
     if getattr(args, 'lexicon', None):
         current_config_for_handler["_cli_lexicon"] = args.lexicon
+    if getattr(args, 'clean_reference', False):
+        current_config_for_handler["_cli_clean_reference"] = True
 
     handler_key = current_config_for_handler.get("handler_function_key", args.model_id)
     handler_func = current_all_handlers.get(handler_key)
@@ -1275,7 +1284,29 @@ def _validate_config():
     return len(issues) == 0
 
 
-def main_cli_entrypoint():
+def _make_voice_pack(args):
+    """--make-voice-pack: a TADA voiceprint is a clone of someone's voice, one
+    step ahead of synthesis, so it passes the same consent gate as cloning."""
+    reference, transcript = args.german_voice_id, getattr(args, 'ref_text', None)
+    if not reference or not reference.lower().endswith(".wav") or not os.path.isfile(reference):
+        logger.error("--make-voice-pack needs the reference recording as --german-voice-id <file.wav>.")
+        return False
+    if not transcript:
+        logger.error("--make-voice-pack needs the transcript of the recording as --ref-text.")
+        return False
+    if not getattr(args, 'i_have_rights', False):
+        logger.error("--make-voice-pack builds a reusable clone of the voice in '%s'. Pass --i-have-rights "
+                     "to attest that you have the speaker's consent, or that it is your own voice.", reference)
+        return False
+    from watermark import log_consent_attestation
+    log_consent_attestation("crispasr_tada", reference, source="CLI --i-have-rights flag (--make-voice-pack)")
+    from handlers.crispasr_handler import make_voice_pack
+    return make_voice_pack(reference, transcript, args.make_voice_pack,
+                           language=getattr(args, 'crispasr_language', None) or getattr(args, 'tts_language', None),
+                           accept_license=getattr(args, 'accept_license', None))
+
+
+def build_parser():
     parser = argparse.ArgumentParser(description="CrispTTS: Modular German Text-to-Speech Synthesizer",
         formatter_class=argparse.RawTextHelpFormatter)
     action_group = parser.add_argument_group(title="Primary Actions")
@@ -1291,6 +1322,11 @@ def main_cli_entrypoint():
         help="Test all models with ALL configured voices. Requires --input-text or --input-file.")
     action_group.add_argument("--skip-models", type=str, nargs='*', default=[],
         help="List of model IDs (space-separated) to skip during --test-all or --test-all-speakers.")
+    action_group.add_argument("--make-voice-pack", type=str, metavar="OUT.gguf",
+        help="Build a reusable TADA voice pack from the reference WAV in --german-voice-id\n"
+             "and its transcript in --ref-text. Requires --i-have-rights, and --accept-license\n"
+             "for the Llama-3.2-licensed TADA encoder/aligner (~700 MB). Synthesize with it\n"
+             "via --model-id crispasr_tada --german-voice-id OUT.gguf.")
     action_group.add_argument("--detect-watermark", type=str, metavar="AUDIO_FILE",
         help="Detect AI-generated watermark in a WAV file and report confidence.")
     action_group.add_argument("--list-disclosure-langs", action="store_true",
@@ -1373,7 +1409,8 @@ def main_cli_entrypoint():
              "Overrides the model's declared speaker_identity; use it when you know\n"
              "more about a voice than the config does.")
     synth_group.add_argument("--lexicon", type=str, default=None, metavar="TSV_PATH",
-        help="Path to a word→phoneme TSV file for custom pronunciation (CrispASR backends).")
+        help="Word→phoneme TSV file for custom pronunciation, or a built-in G2P dictionary\n"
+             "name: 'olaph' (MIT, CrispASR default) or 'open-dict' (CC-BY-SA). CrispASR backends.")
     synth_group.add_argument("--batch", action="store_true",
         help="Batch mode: split input at blank lines, produce numbered output files\n"
              "(e.g., output_001.wav, output_002.wav, ...). Requires --output-dir.")
@@ -1392,6 +1429,26 @@ def main_cli_entrypoint():
         help="Language code for CrispASR synthesis.")
     crispasr_group.add_argument("--accept-license", metavar="LICENSE",
         help="Explicitly accept a restricted CrispASR model license.")
+    crispasr_group.add_argument("--crispasr-hf-repo", metavar="OWNER/REPO:FILE",
+        help="Use this GGUF from Hugging Face instead of the backend's default model.")
+    crispasr_group.add_argument("--crispasr-cache-dir", metavar="DIR",
+        help="Where CrispASR keeps downloaded models (default: ~/.cache/crispasr).")
+    crispasr_group.add_argument("--tts-phonemes", metavar="IPA",
+        help="Speak these IPA phonemes verbatim, skipping G2P (kokoro). Useful to fix one\n"
+             "pronunciation; --input-text is still required and labels the output.")
+    crispasr_group.add_argument("--pad-silence-ms", type=int, metavar="MS",
+        help="Prepend MS milliseconds of silence to the output.")
+    crispasr_group.add_argument("--tts-duration", type=float, metavar="SECONDS",
+        help="Exact output length in seconds (omnivoice).")
+    crispasr_group.add_argument("--reference-language", metavar="LANG",
+        help="Language spoken in a --german-voice-id reference clip, when it differs from\n"
+             "the language to synthesize (cross-lingual cloning).")
+    crispasr_group.add_argument("--ref-asr", metavar="BACKEND",
+        help="ASR backend that transcribes a reference clip when --ref-text is omitted\n"
+             "(CrispASR default: whisper).")
+    crispasr_group.add_argument("--clean-reference", action="store_true",
+        help="Remove background noise and music from a reference WAV before cloning\n"
+             "(CrispASR voice isolator, ~114 MB download). The cleaned copy is temporary.")
     crispasr_group.add_argument("--verify", action="store_true",
         help="Run ASR on TTS output for roundtrip quality verification (requires crispasr binary).")
     crispasr_group.add_argument("--verify-backend", type=str, default="parakeet",
@@ -1454,7 +1511,11 @@ def main_cli_entrypoint():
     api_group.add_argument("--ollama-api-url", type=str, default=OLLAMA_API_URL_DEFAULT if 'OLLAMA_API_URL_DEFAULT' in globals() else "http://localhost:11434/api/generate", help="Override Ollama API URL.")  # noqa: E501
     api_group.add_argument("--ollama-model-name", type=str,
         help="Override model name/tag for Ollama (from config or this flag).")
+    return parser
 
+
+def main_cli_entrypoint():
+    parser = build_parser()
     args = parser.parse_args()
 
     # --- Resolve --backend shortcut to --model-id ---
@@ -1595,6 +1656,9 @@ def main_cli_entrypoint():
         except Exception as e:
             print(f"Cache clear error: {e}")
         return
+
+    if getattr(args, 'make_voice_pack', None):
+        sys.exit(0 if _make_voice_pack(args) else 1)
 
     if args.detect_watermark:
         try:

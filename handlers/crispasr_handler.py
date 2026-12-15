@@ -269,6 +269,18 @@ def _synthesis_command(exe, crisptts_model_config, text, voice_id_or_path_overri
     cli_lexicon = crisptts_model_config.get("_cli_lexicon")
     if cli_lexicon:
         options.append(("--g2p-dict", cli_lexicon))
+    for field, flag in (
+        ("crispasr_phonemes", "--tts-phonemes"),
+        ("crispasr_pad_silence_ms", "--tts-pad-silence-ms"),
+        ("crispasr_duration", "--tts-duration"),
+        ("crispasr_reference_language", "-sl"),
+        ("crispasr_ref_asr", "--ref-asr"),
+        ("crispasr_hf_repo", "--hf-repo"),
+        ("crispasr_cache_dir", "--cache-dir"),
+    ):
+        value = crisptts_model_config.get(field)
+        if value is not None and value != "":
+            options.append((flag, value))
 
     if model_params_override:
         try:
@@ -296,6 +308,81 @@ def _synthesis_command(exe, crisptts_model_config, text, voice_id_or_path_overri
     return cmd
 
 
+
+def _prepared_voice(exe, crisptts_model_config, voice_override, workdir):
+    """The voice to synthesize with: a reference WAV cleaned with CrispASR's
+    voice isolator when --clean-reference asked for it, otherwise unchanged.
+
+    The cleaned copy lives in ``workdir`` and goes away with it. CrispTTS
+    keeps no second copy of anyone's voice beyond the synthesis call.
+    """
+    voice = voice_override or crisptts_model_config.get("default_voice_id")
+    if (crisptts_model_config.get("_cli_clean_reference") and voice
+            and voice.lower().endswith(".wav") and os.path.isfile(voice)):
+        return _clean_reference(exe, voice, workdir) or voice
+    return voice_override
+
+
+def _clean_reference(exe, reference_wav, workdir):
+    """Isolate the voice in ``reference_wav`` (crispasr --separate with the
+    voice-isolator backend). Returns the cleaned WAV, or None on failure."""
+    source = os.path.join(workdir, "reference.wav")
+    shutil.copyfile(reference_wav, source)
+    cmd = [
+        exe, "--separate", "--backend", "voice-isolator", "--auto-download",
+        "-f", source, "--stems", "voice", "--sep-output-dir", workdir,
+        "-t", str(min(os.cpu_count() or 4, 8)),
+    ]
+    logger.info("CrispASR: isolating the voice in the reference clip: %s", " ".join(cmd))
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)  # noqa: S603
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("Reference cleaning failed (%s); using the original clip.", exc)
+        return None
+    cleaned = os.path.join(workdir, "reference_voice.wav")
+    if result.returncode != 0 or not os.path.isfile(cleaned):
+        logger.warning("Reference cleaning failed (code %d): %s; using the original clip.",
+                       result.returncode, (result.stderr or "")[-300:])
+        return None
+    return cleaned
+
+
+def make_voice_pack(reference_wav, transcript, output_path, language=None, accept_license=None):
+    """Build a reusable TADA voice pack (GGUF) from a reference recording.
+
+    Wraps ``crispasr --make-ref``. Fetches only TADA's encoder and aligner
+    (~700 MB, Llama 3.2 licence, so crispasr wants ``accept_license``), not
+    the synthesis model. The caller is responsible for the consent
+    attestation, and crispasr itself refuses without --i-have-rights.
+    Returns True when the pack was written.
+    """
+    exe = _find_crispasr()
+    if not exe:
+        logger.error("CrispASR binary not found.")
+        return False
+    cmd = [
+        exe, "--backend", "tada", "--auto-download", "--make-ref", "--i-have-rights",
+        "--voice", reference_wav, "--ref-text", transcript, "--make-ref-output", output_path,
+        "-t", str(min(os.cpu_count() or 4, 8)),
+    ]
+    if language:
+        cmd.extend(["-l", language])
+    if accept_license:
+        cmd.extend(["--accept-license", accept_license])
+    logger.info("CrispASR: building a voice pack: %s", " ".join(cmd))
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)  # noqa: S603
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.error("Voice pack creation failed: %s", exc)
+        return False
+    if result.returncode != 0 or not os.path.isfile(output_path):
+        logger.error("Voice pack creation failed (code %d): %s",
+                     result.returncode, (result.stderr or "")[-500:])
+        return False
+    logger.info("Voice pack written to %s. Use it with --model-id crispasr_tada --german-voice-id %s",
+                output_path, output_path)
+    return True
+
 def synthesize_with_crispasr(
     crisptts_model_config: dict,
     text: str,
@@ -320,46 +407,46 @@ def synthesize_with_crispasr(
     output_path = output_file_str or "crispasr_tts_output.wav"
     if not output_path.endswith(".wav"):
         output_path += ".wav"
-    cmd = _synthesis_command(
-        exe, crisptts_model_config, text, voice_id_or_path_override, model_params_override, output_path
-    )
+    with tempfile.TemporaryDirectory(prefix="crisptts-") as workdir:
+        voice = _prepared_voice(exe, crisptts_model_config, voice_id_or_path_override, workdir)
+        cmd = _synthesis_command(exe, crisptts_model_config, text, voice, model_params_override, output_path)
 
-    logger.info("CrispASR TTS: Running: %s", " ".join(cmd))
+        logger.info("CrispASR TTS: Running: %s", " ".join(cmd))
 
-    t0 = time.time()
-    try:
-        result = subprocess.run(  # noqa: S603
-            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-            text=True, timeout=300,
-        )
-
-        if result.stderr:
-            for line in result.stderr.strip().splitlines():
-                logger.info("crispasr: %s", line)
-
-        if result.returncode != 0:
-            logger.error(
-                "CrispASR TTS failed (code %d): %s",
-                result.returncode, result.stderr[-500:] if result.stderr else "no output",
+        t0 = time.time()
+        try:
+            result = subprocess.run(  # noqa: S603
+                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                text=True, timeout=300,
             )
-            return
 
-        elapsed = time.time() - t0
-        logger.info("CrispASR TTS: Synthesis completed in %.1fs", elapsed)
+            if result.stderr:
+                for line in result.stderr.strip().splitlines():
+                    logger.info("crispasr: %s", line)
 
-        if os.path.isfile(output_path):
-            logger.info("CrispASR TTS: Output saved to %s", output_path)
-            if play_direct:
-                play_audio(output_path, is_path=True)
-        else:
-            logger.error("CrispASR TTS: Output file not created at %s", output_path)
+            if result.returncode != 0:
+                logger.error(
+                    "CrispASR TTS failed (code %d): %s",
+                    result.returncode, result.stderr[-500:] if result.stderr else "no output",
+                )
+                return
 
-    except subprocess.TimeoutExpired:
-        logger.error("CrispASR TTS: Synthesis timed out after 300s")
-    except FileNotFoundError:
-        logger.error("CrispASR TTS: Executable not found at '%s'", exe)
-    except Exception as e:
-        logger.error("CrispASR TTS: Unexpected error: %s", e, exc_info=True)
+            elapsed = time.time() - t0
+            logger.info("CrispASR TTS: Synthesis completed in %.1fs", elapsed)
+
+            if os.path.isfile(output_path):
+                logger.info("CrispASR TTS: Output saved to %s", output_path)
+                if play_direct:
+                    play_audio(output_path, is_path=True)
+            else:
+                logger.error("CrispASR TTS: Output file not created at %s", output_path)
+
+        except subprocess.TimeoutExpired:
+            logger.error("CrispASR TTS: Synthesis timed out after 300s")
+        except FileNotFoundError:
+            logger.error("CrispASR TTS: Executable not found at '%s'", exe)
+        except Exception as e:
+            logger.error("CrispASR TTS: Unexpected error: %s", e, exc_info=True)
 
 
 def synthesize_with_crispasr_streaming(
@@ -406,10 +493,12 @@ def synthesize_with_crispasr_streaming(
         logger.error("CrispASR TTS (streaming): Too many concurrent synthesis requests.")
         return
     try:
-        cmd = _synthesis_command(exe, crisptts_model_config, text, voice_id_or_path_override,
-                                 model_params_override, None, stream=True)
-        logger.info("CrispASR TTS (streaming): Running: %s", " ".join(cmd))
-        pcm = _stream_and_play(cmd, sd)
+        with tempfile.TemporaryDirectory(prefix="crisptts-") as workdir:
+            voice = _prepared_voice(exe, crisptts_model_config, voice_id_or_path_override, workdir)
+            cmd = _synthesis_command(exe, crisptts_model_config, text, voice,
+                                     model_params_override, None, stream=True)
+            logger.info("CrispASR TTS (streaming): Running: %s", " ".join(cmd))
+            pcm = _stream_and_play(cmd, sd)
     finally:
         _SYNTHESIS_SEMAPHORE.release()
 
