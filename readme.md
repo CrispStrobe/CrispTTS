@@ -77,7 +77,7 @@ NOTE: This is in experimental / work in progress state. Some Python-only models 
   - `--tts-language`: Override language for multilingual models
   - `--pitch-shift`: Pitch shift in Hz for FastPitch backends (needs a crispasr build with `--tts-pitch-shift`, newer than v0.8.60; ignored with a warning otherwise)
   - `--instruct`: Natural-language voice descriptions (Qwen3-TTS VoiceDesign)
-  - `--stream`: Stream audio playback during synthesis
+  - `--stream`: Play each sentence as soon as CrispASR finishes it (`crispasr --tts-stream`)
   - `--output-sample-rate`: Resample output to target sample rate
 - **OpenAI-Compatible API Server** (`--server`):
   - `POST /v1/audio/speech` — drop-in replacement for OpenAI TTS
@@ -281,7 +281,7 @@ python main.py --backend kokoro --input-text "Hello" --output-file out.wav
 | `--pitch-shift HZ` | `0` | Pitch offset in Hz (positive = higher, negative = lower) |
 | `--instruct TEXT` | — | Natural-language voice description for VoiceDesign models (Qwen3-TTS) |
 | `--output-sample-rate HZ` | native | Resample output to target sample rate (e.g. `16000`, `22050`, `44100`) |
-| `--stream` | off | Stream audio playback during synthesis (CrispASR backends only) |
+| `--stream` | off | Play each sentence as soon as it is synthesized (CrispASR backends, needs `sounddevice`); `--output-file` still gets the whole, marked recording |
 | `--ref-text TEXT` | — | Transcript of reference voice audio for inline voice cloning (TADA, dots-tts) |
 | `--no-spoken-disclaimer` | off | Skip the AI-disclosure spoken prefix on voice-cloned audio |
 | `--lexicon TSV_PATH` | — | Custom word→phoneme TSV file for CrispASR pronunciation (passed as `--g2p-dict`) |

@@ -834,3 +834,68 @@ class TestLiveCrispASR(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestTtsStream(unittest.TestCase):
+    """--stream reads crispasr --tts-stream: s16le PCM on stdout, rate on stderr."""
+
+    # Stands in for crispasr: announces the rate, then emits two "sentences"
+    # with a pause between them, the second one split mid-sample.
+    FAKE = (
+        "import sys, time\n"
+        "sys.stderr.write('crispasr: streaming TTS as s16le mono @ 16000 Hz to stdout\\n'); sys.stderr.flush()\n"
+        "out = sys.stdout.buffer\n"
+        "out.write(b'\\x01\\x00' * 800); out.flush(); time.sleep(0.2)\n"
+        "out.write(b'\\x02'); out.flush(); out.write(b'\\x00' + b'\\x03\\x00' * 399); out.flush()\n"
+    )
+
+    def _fake_sd(self):
+        played = []
+
+        class Stream:
+            def __init__(self, samplerate, channels, dtype):
+                played.append(samplerate)
+
+            def start(self):
+                pass
+
+            def write(self, samples):
+                played.append(len(samples))
+
+            def stop(self):
+                pass
+
+            def close(self):
+                pass
+
+        return played, MagicMock(OutputStream=Stream)
+
+    def test_plays_incrementally_and_returns_all_pcm(self):
+        import sys
+
+        from handlers.crispasr_handler import _stream_and_play
+
+        played, sd = self._fake_sd()
+        rate, pcm = _stream_and_play([sys.executable, "-c", self.FAKE], sd)
+        self.assertEqual(rate, 16000)
+        self.assertEqual(len(pcm), 2 * 1200)
+        self.assertEqual(played[0], 16000)
+        self.assertGreater(len(played) - 1, 1, "audio should reach the device in more than one write")
+        self.assertEqual(sum(played[1:]), 1200)
+
+    def test_failure_returns_none(self):
+        import sys
+
+        from handlers.crispasr_handler import _stream_and_play
+
+        _, sd = self._fake_sd()
+        self.assertIsNone(_stream_and_play([sys.executable, "-c", "import sys; sys.exit(3)"], sd))
+
+    def test_stream_command_replaces_the_output_file(self):
+        from handlers.crispasr_handler import _synthesis_command
+
+        with patch("handlers.crispasr_handler._supported_options", return_value=None):
+            cmd = _synthesis_command("crispasr", {"crispasr_backend": "kokoro"}, "Hi", None, None, None,
+                                     stream=True)
+        self.assertIn("--tts-stream", cmd)
+        self.assertNotIn("--tts-output", cmd)

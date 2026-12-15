@@ -197,14 +197,14 @@ def _supported_options(exe):
 
 
 def _synthesis_command(exe, crisptts_model_config, text, voice_id_or_path_override,
-                       model_params_override, output_path):
+                       model_params_override, output_path, stream=False):
     backend = crisptts_model_config.get("crispasr_backend")
     model_path = crisptts_model_config.get("crispasr_model_path", "auto")
     cmd = [
         exe,
         "-m", model_path,
         "--tts", text,
-        "--tts-output", output_path,
+        *(["--tts-stream"] if stream else ["--tts-output", output_path]),
         "-t", str(min(os.cpu_count() or 4, 8)),
         "--auto-download",
     ]
@@ -370,131 +370,115 @@ def synthesize_with_crispasr_streaming(
     output_file_str: str | None,
     play_direct: bool,
 ):
-    """Streaming TTS: plays audio as crispasr generates it.
+    """Streaming TTS: plays each sentence as crispasr finishes it.
 
-    Runs crispasr with --tts-output pointing to a temp file, then
-    starts playback as soon as the file appears while synthesis may
-    still be running. Falls back to non-streaming if sounddevice
-    is unavailable.
+    Uses ``crispasr --tts-stream``, which writes s16le mono PCM to stdout
+    sentence by sentence and announces the sample rate on stderr. The PCM is
+    also collected and written to ``output_file_str``, which run_synthesis()
+    then marks like any other output. Falls back to non-streaming synthesis
+    when sounddevice is missing or the binary has no --tts-stream.
     """
-    import struct
-    import threading
-
-    try:
-        import sounddevice as sd
-    except ImportError:
-        logger.warning("sounddevice not installed — falling back to non-streaming synthesis.")
+    def _fallback(reason):
+        logger.warning("%s — falling back to non-streaming synthesis.", reason)
         return synthesize_with_crispasr(
             crisptts_model_config, text, voice_id_or_path_override,
             model_params_override, output_file_str, play_direct,
         )
 
+    try:
+        import sounddevice as sd
+    except ImportError:
+        return _fallback("sounddevice not installed")
+
+    exe = _find_crispasr()
+    if not exe:
+        logger.error("CrispASR binary not found.")
+        return
+    supported = _supported_options(exe)
+    if supported is not None and "--tts-stream" not in supported:
+        return _fallback("This crispasr binary has no --tts-stream")
+
     model_id = crisptts_model_config.get("crisptts_model_id", "crispasr_unknown")
-    backend = crisptts_model_config.get("crispasr_backend")
-    logger.info("CrispASR TTS (streaming): Starting for '%s' (backend: %s)", model_id, backend)
+    logger.info("CrispASR TTS (streaming): Starting for '%s' (backend: %s)",
+                model_id, crisptts_model_config.get("crispasr_backend"))
 
     if not _SYNTHESIS_SEMAPHORE.acquire(timeout=30):
         logger.error("CrispASR TTS (streaming): Too many concurrent synthesis requests.")
         return
-
-    exe = _find_crispasr()
-    if not exe:
-        _SYNTHESIS_SEMAPHORE.release()
-        logger.error("CrispASR binary not found.")
-        return
-
-    # Use temp file for output, will stream-read it
-    fd, tmp_wav = tempfile.mkstemp(suffix=".wav")
-    os.close(fd)
-
-    cmd = _synthesis_command(
-        exe, crisptts_model_config, text, voice_id_or_path_override, model_params_override, tmp_wav
-    )
-
-    logger.info("CrispASR TTS (streaming): Running: %s", " ".join(cmd))
-
-    synthesis_done = threading.Event()
-    synth_error = [None]
-
-    def _run_synthesis():
-        try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)  # noqa: S603
-            if result.returncode != 0:
-                synth_error[0] = result.stderr[-500:] if result.stderr else "unknown error"
-        except Exception as e:
-            synth_error[0] = str(e)
-        finally:
-            synthesis_done.set()
-
-    synth_thread = threading.Thread(target=_run_synthesis, daemon=True)
-    synth_thread.start()
-
-    # Wait for the WAV file to appear (synthesis started writing)
-    import time as _time
-    for _ in range(600):  # up to 60 seconds
-        if os.path.isfile(tmp_wav) and os.path.getsize(tmp_wav) > 44:
-            break
-        if synthesis_done.is_set():
-            break
-        _time.sleep(0.1)
-
-    # Stream playback: read WAV header, then stream PCM chunks
     try:
-        if os.path.isfile(tmp_wav) and os.path.getsize(tmp_wav) > 44:
-            with open(tmp_wav, "rb") as f:
-                header = f.read(44)
-                if len(header) >= 28:
-                    sr = struct.unpack_from("<I", header, 24)[0]
-                else:
-                    sr = 24000
-                logger.info("CrispASR TTS (streaming): Playing at %d Hz...", sr)
-                stream = sd.OutputStream(samplerate=sr, channels=1, dtype="int16")
-                stream.start()
-                try:
-                    while not synthesis_done.is_set() or f.tell() < os.path.getsize(tmp_wav):
-                        chunk = f.read(4096)
-                        if chunk:
-                            import numpy as np
-                            samples = np.frombuffer(chunk, dtype=np.int16)
-                            stream.write(samples.reshape(-1, 1))
-                        elif not synthesis_done.is_set():
-                            _time.sleep(0.05)
-                        else:
-                            # Read any remaining data
-                            remaining = f.read()
-                            if remaining:
-                                samples = np.frombuffer(remaining, dtype=np.int16)
-                                stream.write(samples.reshape(-1, 1))
-                            break
-                finally:
-                    stream.stop()
-                    stream.close()
-    except Exception as e:
-        logger.warning("Streaming playback error: %s", e)
-
-    synth_thread.join(timeout=10)
-
-    if synth_error[0]:
-        logger.error("CrispASR TTS (streaming): Synthesis error: %s", synth_error[0])
-
-    # Copy to the final output if requested. Marking is deliberately NOT done
-    # here: run_synthesis() puts every output through mark_audio_file(), which
-    # injects the metadata, signs, and gates on verification. Injecting the
-    # LIST/INFO chunk from this handler used to make that gate short-circuit on
-    # is_marked(), delivering audio whose only mark was the strippable chunk
-    # this line wrote. A handler writes audio; marking has one owner.
-    if output_file_str and os.path.isfile(tmp_wav):
-        import shutil
-        shutil.copy2(tmp_wav, output_file_str)
-        logger.info("CrispASR TTS (streaming): Output saved to %s", output_file_str)
-
-    # Cleanup temp
-    try:
-        os.unlink(tmp_wav)
-    except OSError:
-        pass
+        cmd = _synthesis_command(exe, crisptts_model_config, text, voice_id_or_path_override,
+                                 model_params_override, None, stream=True)
+        logger.info("CrispASR TTS (streaming): Running: %s", " ".join(cmd))
+        pcm = _stream_and_play(cmd, sd)
     finally:
         _SYNTHESIS_SEMAPHORE.release()
+
+    if pcm is None:
+        return
+    sample_rate, data = pcm
+    if output_file_str and data:
+        import wave
+        with wave.open(output_file_str, "wb") as out:
+            out.setnchannels(1)
+            out.setsampwidth(2)
+            out.setframerate(sample_rate)
+            out.writeframes(data)
+        logger.info("CrispASR TTS (streaming): Output saved to %s", output_file_str)
+
+
+_STREAM_RATE = re.compile(r"@\s*(\d+)\s*Hz")
+
+
+def _stream_and_play(cmd, sd):
+    """Run a --tts-stream command, play its PCM as it arrives, and return
+    ``(sample_rate, pcm_bytes)``, or None when synthesis failed."""
+    import numpy as np
+
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)  # noqa: S603
+    rate_known = threading.Event()
+    state = {"rate": None, "stderr": []}
+
+    def _read_stderr():
+        for raw in proc.stderr:
+            line = raw.decode("utf-8", errors="replace").rstrip()
+            state["stderr"] = (state["stderr"] + [line])[-20:]
+            if state["rate"] is None and (m := _STREAM_RATE.search(line)):
+                state["rate"] = int(m.group(1))
+                rate_known.set()
+        rate_known.set()  # stderr closed: stop waiting either way
+
+    reader = threading.Thread(target=_read_stderr, daemon=True)
+    reader.start()
+
+    collected = bytearray()
+    played = 0
+    stream = None
+    try:
+        while chunk := proc.stdout.read1(8192):
+            collected += chunk
+            if stream is None:
+                rate_known.wait(timeout=30)
+                stream = sd.OutputStream(samplerate=state["rate"] or 24000, channels=1, dtype="int16")
+                stream.start()
+            playable = (len(collected) - played) // 2 * 2
+            if playable:
+                stream.write(np.frombuffer(bytes(collected[played:played + playable]), dtype=np.int16))
+                played += playable
+    except Exception as exc:  # playback trouble must not lose the audio
+        logger.warning("Streaming playback error: %s", exc)
+        collected += proc.stdout.read()
+    finally:
+        if stream is not None:
+            stream.stop()
+            stream.close()
+
+    proc.wait()
+    reader.join(timeout=5)
+    if proc.returncode != 0:
+        logger.error("CrispASR TTS (streaming): crispasr exited %d: %s",
+                     proc.returncode, " | ".join(state["stderr"][-5:]))
+        return None
+    return state["rate"] or 24000, bytes(collected[: len(collected) // 2 * 2])
 
 
 def verify_tts_with_asr(
