@@ -583,10 +583,9 @@ class TestExpandedParamMap(unittest.TestCase):
         self.assertIn("25", cmd)
         self.assertIn("--tts-cfg-scale", cmd)
         self.assertIn("2.0", cmd)
-        self.assertIn("--tts-noise-temp", cmd)
-        self.assertIn("0.6", cmd)
-        self.assertIn("--tts-num-steps", cmd)
-        self.assertIn("20", cmd)
+        # crispasr has no noise-temperature option; num_steps is --tts-steps.
+        self.assertNotIn("0.6", cmd)
+        self.assertEqual(cmd[cmd.index("--tts-steps") + 1], "20")
 
     @patch("handlers.crispasr_handler.subprocess.run")
     def test_ref_text_passthrough(self, mock_run):

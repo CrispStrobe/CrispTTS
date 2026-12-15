@@ -5,6 +5,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -89,21 +90,50 @@ class TestCLINewFlags(unittest.TestCase):
 
 
 class TestCrispASRHandlerParamMap(unittest.TestCase):
-    """Test that param_map in crispasr_handler includes new params."""
+    """Synthesis options must be ones the crispasr binary accepts: it exits on
+    any unknown argument, so a single stale flag fails the whole synthesis."""
 
-    def test_param_map_has_speech_speed(self):
-        """speech_speed should map to --pace in param_map."""
-        # Read source file directly to avoid NeMo import chain via handlers/__init__
-        src_path = Path(__file__).resolve().parent.parent / "handlers" / "crispasr_handler.py"
-        src = src_path.read_text()
-        self.assertIn('"speech_speed"', src)
-        self.assertIn('"--pace"', src)
+    # Options `crispasr --help` lists in v0.8.60 (a subset).
+    V0_8_60 = frozenset({"-tp", "-n", "--seed", "--top-p", "--top-k", "--tts-speed", "--tts-steps",
+                         "--tts-cfg-scale", "--g2p-dict", "--frequency-penalty"})
 
-    def test_param_map_has_pitch_shift(self):
-        src_path = Path(__file__).resolve().parent.parent / "handlers" / "crispasr_handler.py"
-        src = src_path.read_text()
-        self.assertIn('"pitch_shift"', src)
-        self.assertIn('"--pitch-shift"', src)
+    def _cmd(self, config, params=None, supported=V0_8_60):
+        from handlers.crispasr_handler import _synthesis_command
+
+        with patch("handlers.crispasr_handler._supported_options", return_value=supported):
+            return _synthesis_command("crispasr", {"crispasr_backend": "kokoro", **config},
+                                      "Hallo", None, params, "out.wav")
+
+    def test_speech_speed_uses_tts_speed(self):
+        cmd = self._cmd({"_cli_speech_speed": 1.3})
+        self.assertEqual(cmd[cmd.index("--tts-speed") + 1], "1.3")
+        self.assertNotIn("--pace", cmd)
+
+    def test_cli_speed_wins_over_model_params_speed(self):
+        cmd = self._cmd({"_cli_speech_speed": 1.3}, '{"speech_speed": 2.0}')
+        self.assertEqual(cmd.count("--tts-speed"), 1)
+        self.assertEqual(cmd[cmd.index("--tts-speed") + 1], "1.3")
+
+    def test_lexicon_uses_g2p_dict(self):
+        cmd = self._cmd({"_cli_lexicon": "words.tsv"})
+        self.assertEqual(cmd[cmd.index("--g2p-dict") + 1], "words.tsv")
+
+    def test_pitch_shift_dropped_when_binary_lacks_it(self):
+        self.assertNotIn("--tts-pitch-shift", self._cmd({"_cli_pitch_shift": 40.0}))
+
+    def test_pitch_shift_passed_when_binary_has_it(self):
+        cmd = self._cmd({"_cli_pitch_shift": 40.0}, supported=self.V0_8_60 | {"--tts-pitch-shift"})
+        self.assertEqual(cmd[cmd.index("--tts-pitch-shift") + 1], "40.0")
+
+    def test_unknown_model_params_are_dropped(self):
+        cmd = self._cmd({}, '{"temperature": 0.7, "exaggeration": 0.5, "cfg_weight": 3}')
+        self.assertEqual(cmd[cmd.index("-tp") + 1], "0.7")
+        self.assertNotIn("--exaggeration", cmd)
+        self.assertNotIn("--cfg-weight", cmd)
+
+    def test_unreadable_help_passes_options_through(self):
+        cmd = self._cmd({"_cli_pitch_shift": 40.0}, supported=None)
+        self.assertIn("--tts-pitch-shift", cmd)
 
 
 class TestCLIConfigInjection(unittest.TestCase):
