@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 
+from handlers import crispasr_library
 from utils import play_audio
 
 logger = logging.getLogger("CrispTTS.handlers.crispasr")
@@ -383,6 +384,36 @@ def make_voice_pack(reference_wav, transcript, output_path, language=None, accep
                 output_path, output_path)
     return True
 
+
+def _synthesize_in_process(config, text, voice, model_params, output_path):
+    """Try the crispasr Python package. True when it wrote ``output_path``;
+    False when the CLI should run instead (or, for engine=library, when
+    synthesis failed and nothing more should be tried)."""
+    choice = crispasr_library.engine_choice(config)
+    if choice == "cli":
+        return False
+    if not crispasr_library.available():
+        if choice == "library":
+            logger.error("CrispASR engine 'library' needs the crispasr package: pip install 'crisptts[crispasr]'")
+        return False
+    t0 = time.time()
+    try:
+        crispasr_library.synthesize(config, text, voice, model_params, output_path)
+    except crispasr_library.Unsupported as why:
+        if choice == "library":
+            logger.error("CrispASR library engine cannot do this request: %s", why)
+        else:
+            logger.info("CrispASR library engine: %s; using the crispasr CLI.", why)
+        return False
+    except (RuntimeError, OSError, ValueError) as exc:
+        if choice == "library":
+            logger.error("CrispASR library synthesis failed: %s", exc)
+        else:
+            logger.warning("CrispASR library synthesis failed (%s); using the crispasr CLI.", exc)
+        return False
+    logger.info("CrispASR TTS (library): Synthesis completed in %.1fs, saved to %s", time.time() - t0, output_path)
+    return True
+
 def synthesize_with_crispasr(
     crisptts_model_config: dict,
     text: str,
@@ -396,6 +427,18 @@ def synthesize_with_crispasr(
     backend = crisptts_model_config.get("crispasr_backend")
     logger.info("CrispASR TTS: Starting synthesis for '%s' (backend: %s)", model_id, backend)
 
+    output_path = output_file_str or "crispasr_tts_output.wav"
+    if not output_path.endswith(".wav"):
+        output_path += ".wav"
+
+    if _synthesize_in_process(crisptts_model_config, text, voice_id_or_path_override,
+                              model_params_override, output_path):
+        if play_direct:
+            play_audio(output_path, is_path=True)
+        return
+    if crispasr_library.engine_choice(crisptts_model_config) == "library":
+        return
+
     exe = _find_crispasr()
     if not exe:
         logger.error(
@@ -403,10 +446,6 @@ def synthesize_with_crispasr(
             "https://github.com/CrispStrobe/CrispASR, or place on PATH."
         )
         return
-
-    output_path = output_file_str or "crispasr_tts_output.wav"
-    if not output_path.endswith(".wav"):
-        output_path += ".wav"
     with tempfile.TemporaryDirectory(prefix="crisptts-") as workdir:
         voice = _prepared_voice(exe, crisptts_model_config, voice_id_or_path_override, workdir)
         cmd = _synthesis_command(exe, crisptts_model_config, text, voice, model_params_override, output_path)

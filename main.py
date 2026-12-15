@@ -160,6 +160,7 @@ def _apply_cli_overrides_to_config(model_config_dict, model_id_key, cli_args):
             ("ref_asr", "crispasr_ref_asr"),
             ("crispasr_hf_repo", "crispasr_hf_repo"),
             ("crispasr_cache_dir", "crispasr_cache_dir"),
+            ("crispasr_engine", "crispasr_engine"),
         ):
             if value := getattr(cli_args, option, None):
                 config_to_modify[field] = value
@@ -1429,6 +1430,11 @@ def build_parser():
         help="Language code for CrispASR synthesis.")
     crispasr_group.add_argument("--accept-license", metavar="LICENSE",
         help="Explicitly accept a restricted CrispASR model license.")
+    crispasr_group.add_argument("--crispasr-engine", choices=["auto", "library", "cli"],
+        help="How to run CrispASR engines: 'library' in-process through the crispasr\n"
+             "Python package (pip install 'crisptts[crispasr]'; models stay loaded between\n"
+             "calls), 'cli' through the crispasr binary, 'auto' (default) the library when\n"
+             "installed and able, else the binary. Env: CRISPTTS_CRISPASR_ENGINE.")
     crispasr_group.add_argument("--crispasr-hf-repo", metavar="OWNER/REPO:FILE",
         help="Use this GGUF from Hugging Face instead of the backend's default model.")
     crispasr_group.add_argument("--crispasr-cache-dir", metavar="DIR",

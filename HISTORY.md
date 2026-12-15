@@ -2792,3 +2792,54 @@ The pinned release is v0.8.60. Intel macOS stays on v0.8.59 because v0.8.60's
 build of that archive was cancelled.
 
 ### Status: COMPLETE — 475 pass, 10 skipped on numpy 1.26.4 and 2.5.5, ruff clean
+
+---
+
+## Phase 36: using more of CrispASR (v0.9.16, unreleased)
+
+Asked what else CrispASR offers, the answer was more than expected, and one existing
+feature turned out not to do what it said.
+
+**`--stream` didn't stream.** It waited for crispasr to finish writing the whole
+WAV, then played it, so nothing was heard sooner than without the flag.
+`crispasr --tts-stream` already sends s16le PCM to stdout one sentence at a time and
+announces the rate on stderr. CrispTTS now plays that as it arrives and writes
+the collected PCM as the output file, which is marked as before. The kokoro test
+confirms it: the first audio reached the device after the first sentence, and
+the written file holds exactly the samples played (174000 of 174000).
+
+**Pass-throughs**, each checked against the v0.8.60 binary: `--tts-phonemes`,
+`--pad-silence-ms` (measured: 0.45 s of digital silence, then speech),
+`--tts-duration`, `--reference-language`, `--ref-asr`, `--crispasr-hf-repo`,
+`--crispasr-cache-dir`. `--lexicon` now also accepts the built-in `olaph` and
+`open-dict` dictionaries.
+
+**Cloning helpers.** `--clean-reference` runs the reference through CrispASR's
+voice isolator; on a clip with added noise and hum, SNR went from -7.2 dB to
++9.3 dB. The cleaned copy lives in a temp dir for one call. Consent is logged
+against the original recording's hash, which is what the attestation is about.
+`--make-voice-pack` wraps `crispasr --make-ref` for reusable TADA voiceprints. A
+voiceprint is a clone, so it passes the same `--i-have-rights` gate and consent
+log. It downloads only the encoder and aligner (~700 MB, Llama 3.2 licence), not
+the 1B/3B synthesis model.
+
+**In-process engine.** `pip install crisptts[crispasr]` adds the crispasr wheel,
+which bundles libcrispasr. Three things were learned building it:
+
+- *Load time is not the bottleneck for kokoro.* Measured back to back with
+  load average ~16: CLI 298–320 s per call, library 2.0 s to load and
+  222–255 s per synthesis. The library was still faster per call, and a
+  multi-GB model's load is far larger, but "no reload" alone does not explain
+  much for small models.
+- *Language is a separate setting.* Without `set_target_language`, kokoro
+  phonemized German text with the English lexicon (`dˈæs ˈɪst ˈɛɪn …`). With
+  it, the phonemes match the CLI's `-l de` output (`das ɪst aɪn …`).
+- *Settings are sticky on a Session*, so a cached one is reused only for an
+  identical configuration. Anything else loads a fresh one, and only one is
+  kept, since TTS models run to gigabytes.
+
+The library has no consent gate of its own; by design CrispASR leaves that to
+the integrator. CrispTTS's gate runs before either engine, and so do its own
+spoken disclosure and marking. Anything the library cannot reproduce exactly
+raises `Unsupported`, and the binary runs instead. `--crispasr-engine library`
+turns that fallback into an error.

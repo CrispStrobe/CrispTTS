@@ -170,6 +170,7 @@ crisptts_project/
    pip install crisptts[robust]          # RECOMMENDED: AudioSeal neural watermark (MIT)
    pip install crisptts[watermark-mit]   # WavMark instead — quieter, much slower
    pip install crisptts[dev]             # ruff, bandit, pytest
+   pip install crisptts[crispasr]        # CrispASR engines in-process (see --crispasr-engine)
    ```
 
    C2PA signing (`c2pa-python`), container metadata (`mutagen`), `soundfile`
@@ -291,6 +292,7 @@ python main.py --backend kokoro --input-text "Hello" --output-file out.wav
 | `--reference-language LANG` | — | Language of the voice-cloning reference clip, for cross-lingual cloning |
 | `--ref-asr BACKEND` | `whisper` | ASR used to transcribe a reference clip when `--ref-text` is omitted |
 | `--crispasr-hf-repo OWNER/REPO:FILE` | — | Use any GGUF from Hugging Face instead of the backend default |
+| `--crispasr-engine auto\|library\|cli` | `auto` | Run CrispASR engines in-process via the `crispasr` package (models stay loaded) or through the binary; `auto` uses the package when installed and able |
 | `--crispasr-cache-dir DIR` | `~/.cache/crispasr` | Where CrispASR keeps downloaded models |
 | `--batch` | off | Split input at blank lines, produce numbered output files |
 | `--jobs N` | `1` | Concurrent synthesis jobs for `--batch` mode |
@@ -434,6 +436,23 @@ python main.py --model-id crispasr_qwen3_tts_voicedesign --instruct "A calm elde
 **Streaming playback (hear audio while it generates):**
 ```bash
 python main.py --model-id crispasr_kokoro --input-text "Dies wird sofort abgespielt." --stream
+```
+
+**CrispASR in-process (`pip install crisptts[crispasr]`):**
+
+The `crispasr` wheel bundles the native library, so CrispTTS can synthesize
+without the binary. It keeps the loaded model between calls with identical
+settings, which helps the API server and `--batch` most, and its parameter
+setters cover keys the binary has no flags for (`cfg_weight`, `exaggeration`,
+`min_p`, `repetition_penalty`, `length_scale`, `speaker_id`, `do_sample`,
+`num_candidates`, `noise_temp`). Requests it cannot reproduce exactly (pitch
+shift, `--tts-duration`, `--clean-reference`, `--crispasr-hf-repo`, speed on
+engines other than kokoro, a backend's unusual companion files) go to the
+binary automatically. Consent checks and AI-provenance marking are identical
+on both paths.
+```bash
+python main.py --model-id crispasr_kokoro --crispasr-engine library --input-text "Hallo." --output-file a.wav
+CRISPTTS_CRISPASR_ENGINE=cli python main.py --server   # force the binary
 ```
 
 **Run as OpenAI-compatible API server:**

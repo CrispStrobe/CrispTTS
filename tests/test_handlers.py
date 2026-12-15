@@ -989,3 +989,164 @@ class TestVoiceCloningHelpers(unittest.TestCase):
             consent.assert_called_once()
             build.assert_called_once_with(ref.name, "Hallo zusammen", "pack.gguf",
                                           language="de", accept_license="llama3.2")
+
+
+class TestCrispASRLibraryEngine(unittest.TestCase):
+    """The in-process engine, against a fake crispasr package that records calls."""
+
+    def setUp(self):
+        import sys
+        import tempfile
+        import types
+
+        from handlers import crispasr_library
+
+        self.lib = crispasr_library
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.calls = calls = []
+        tmp = self.tmp.name
+
+        class Session:
+            opened = []
+
+            def __init__(self, model_path, n_threads=4, **_):
+                self.model = model_path
+                self.closed = False
+                Session.opened.append(self)
+
+            @staticmethod
+            def available_backends():
+                return ["kokoro", "orpheus", "f5-tts"]
+
+            def speakers(self):
+                return ["Anton"]
+
+            def synthesize(self, text):
+                import numpy as np
+                calls.append(("synthesize", text))
+                return np.zeros(2400, dtype=np.float32)
+
+            def output_sample_rate(self):
+                return 24000
+
+            def close(self):
+                self.closed = True
+
+            def __getattr__(self, name):
+                if name.startswith("set_"):
+                    return lambda *a: calls.append((name, *a))
+                raise AttributeError(name)
+
+        def artifact(kind, filename):
+            return types.SimpleNamespace(kind=kind, filename=filename, url="https://example/" + filename)
+
+        bundles = {
+            "kokoro": types.SimpleNamespace(license="", requires_acceptance=False, artifacts=[
+                artifact("primary", "kokoro.gguf"), artifact("companion", "voice-af_heart.gguf")]),
+            "orpheus": types.SimpleNamespace(license="llama3.2 (x)", requires_acceptance=True, artifacts=[
+                artifact("primary", "orpheus.gguf"), artifact("companion", "snac.gguf")]),
+        }
+
+        def cache_ensure_file(filename, url, quiet=False, cache_dir_override=None):
+            path = os.path.join(tmp, filename)
+            open(path, "wb").close()
+            return path
+
+        self.Session = Session
+        fake = types.SimpleNamespace(
+            Session=Session,
+            registry_default_bundle=bundles.get,
+            cache_ensure_file=cache_ensure_file,
+            kokoro_resolve_for_lang=lambda model, lang: types.SimpleNamespace(
+                model_path=model, voice_path=os.path.join(tmp, f"voice-{lang}.gguf")),
+        )
+        patcher = patch.dict(sys.modules, {"crispasr": fake})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        env = patch.dict(os.environ, {"CRISPTTS_CRISPASR_ENGINE": "auto"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.addCleanup(self.lib.clear_sessions)
+        self.lib.clear_sessions()
+
+    def _kokoro(self, **extra):
+        return {"crispasr_backend": "kokoro", "crispasr_model_path": "auto", "language": "de",
+                "default_voice_id": "df_victoria", **extra}
+
+    def _out(self):
+        return os.path.join(self.tmp.name, "out.wav")
+
+    def test_kokoro_reuses_its_session(self):
+        import soundfile as sf
+
+        for text in ("Eins.", "Zwei."):
+            self.lib.synthesize(self._kokoro(_cli_speech_speed=1.25), text, None, None, self._out())
+        self.assertEqual(len(self.Session.opened), 1, "the second call should reuse the loaded model")
+        self.assertIn(("set_voice", os.path.join(self.tmp.name, "voice-de.gguf")), self.calls)
+        self.assertIn(("set_target_language", "de"), self.calls)
+        self.assertIn(("set_length_scale", 0.8), self.calls)
+        self.assertEqual(sf.info(self._out()).samplerate, 24000)
+
+    def test_changed_settings_load_a_new_session(self):
+        self.lib.synthesize(self._kokoro(), "Eins.", None, None, self._out())
+        self.lib.synthesize(self._kokoro(), "Zwei.", None, '{"seed": 7}', self._out())
+        self.assertEqual(len(self.Session.opened), 2)
+        self.assertTrue(self.Session.opened[0].closed)
+        self.assertIn(("set_tts_seed", 7), self.calls)
+
+    def test_server_speed_param_works_for_kokoro(self):
+        # The API server passes speed as both _cli_speech_speed and a model param.
+        self.lib.synthesize(self._kokoro(_cli_speech_speed=2.0), "Hallo.", None, '{"speech_speed": 2.0}',
+                            self._out())
+        self.assertIn(("set_length_scale", 0.5), self.calls)
+
+    def test_params_the_cli_lacks_reach_the_library(self):
+        self.lib.synthesize(self._kokoro(), "Hallo.", None, '{"cfg_weight": 3.0, "exaggeration": 0.6}',
+                            self._out())
+        self.assertIn(("set_cfg_weight", 3.0), self.calls)
+        self.assertIn(("set_exaggeration", 0.6), self.calls)
+
+    def test_cli_only_requests_are_unsupported(self):
+        for config, params in (
+            (self._kokoro(_cli_pitch_shift=30.0), None),
+            (self._kokoro(_cli_clean_reference=True), None),
+            (self._kokoro(), '{"pitch_shift": 20}'),
+            ({"crispasr_backend": "f5-tts"}, '{"speech_speed": 1.2}'),
+            ({"crispasr_backend": "f5-tts", "_cli_speech_speed": 1.2}, None),
+        ):
+            with self.assertRaises(self.lib.Unsupported):
+                self.lib.synthesize(config, "Hallo.", None, params, self._out())
+        self.assertEqual(self.Session.opened, [])
+
+    def test_restricted_licence_needs_acceptance(self):
+        config = {"crispasr_backend": "orpheus", "crispasr_model_path": "auto"}
+        with self.assertRaises(self.lib.Unsupported):
+            self.lib.synthesize(config, "Hallo.", "Anton", None, self._out())
+        self.lib.synthesize({**config, "crispasr_accept_license": "llama3.2"}, "Hallo.", "Anton", None,
+                            self._out())
+        self.assertIn(("set_codec_path", os.path.join(self.tmp.name, "snac.gguf")), self.calls)
+        self.assertIn(("set_speaker_name", "Anton"), self.calls)
+
+    @patch("handlers.crispasr_handler.subprocess.run")
+    def test_handler_falls_back_to_the_cli(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+        from handlers.crispasr_handler import synthesize_with_crispasr
+
+        with patch("handlers.crispasr_handler._find_crispasr", return_value="/usr/bin/crispasr"):
+            synthesize_with_crispasr(self._kokoro(_cli_pitch_shift=30.0), "Hallo.", None, None, self._out(), False)
+        self.assertTrue(mock_run.called, "an unsupported request should run the CLI")
+
+        mock_run.reset_mock()
+        with patch("handlers.crispasr_handler._find_crispasr", return_value="/usr/bin/crispasr"):
+            synthesize_with_crispasr(self._kokoro(), "Hallo.", None, None, self._out(), False)
+        self.assertFalse(mock_run.called, "a supported request should stay in-process")
+
+    @patch("handlers.crispasr_handler.subprocess.run")
+    def test_engine_library_never_runs_the_cli(self, mock_run):
+        from handlers.crispasr_handler import synthesize_with_crispasr
+
+        with patch("handlers.crispasr_handler._find_crispasr", return_value="/usr/bin/crispasr"):
+            synthesize_with_crispasr(self._kokoro(_cli_pitch_shift=30.0, crispasr_engine="library"),
+                                     "Hallo.", None, None, self._out(), False)
+        mock_run.assert_not_called()
