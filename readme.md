@@ -16,7 +16,7 @@ NOTE: This is in experimental / work in progress state. Some Python-only models 
 ## Features
 
 - **37+ TTS Engine Support**:
-  - **CrispASR native C++ engines** (71 backend names in v0.8.57, no Python ML dependencies):
+  - **CrispASR native C++ engines** (71 backend names in v0.8.60, no Python ML dependencies):
     - Kokoro (multilingual, Apache 2.0)
     - Orpheus + Kartoffel-Orpheus DE (19 German speakers, llama3.2 license)
     - Qwen3-TTS (voice cloning + voice design, Apache 2.0)
@@ -71,11 +71,11 @@ NOTE: This is in experimental / work in progress state. Some Python-only models 
 - **CrispASR Integration**:
   - `--verify`: ASR roundtrip verification of TTS output quality
   - `--translate`: Pre-synthesis translation (EN→DE via m2m100/MadLad)
-  - `--speech-speed`: Rate multiplier (maps to CrispASR `--pace`)
+  - `--speech-speed`: Rate multiplier (maps to CrispASR `--tts-speed`)
   - `--trim-silence`: Remove leading/trailing silence from output
   - `--tts-steps`: Diffusion model inference steps (quality vs speed)
   - `--tts-language`: Override language for multilingual models
-  - `--pitch-shift`: Pitch shift in Hz for FastPitch backends
+  - `--pitch-shift`: Pitch shift in Hz for FastPitch backends (needs a crispasr build with `--tts-pitch-shift`, newer than v0.8.60; ignored with a warning otherwise)
   - `--instruct`: Natural-language voice descriptions (Qwen3-TTS VoiceDesign)
   - `--stream`: Stream audio playback during synthesis
   - `--output-sample-rate`: Resample output to target sample rate
@@ -284,7 +284,7 @@ python main.py --backend kokoro --input-text "Hello" --output-file out.wav
 | `--stream` | off | Stream audio playback during synthesis (CrispASR backends only) |
 | `--ref-text TEXT` | — | Transcript of reference voice audio for inline voice cloning (TADA, dots-tts) |
 | `--no-spoken-disclaimer` | off | Skip the AI-disclosure spoken prefix on voice-cloned audio |
-| `--lexicon TSV_PATH` | — | Custom word→phoneme TSV file for CrispASR pronunciation |
+| `--lexicon TSV_PATH` | — | Custom word→phoneme TSV file for CrispASR pronunciation (passed as `--g2p-dict`) |
 | `--batch` | off | Split input at blank lines, produce numbered output files |
 | `--jobs N` | `1` | Concurrent synthesis jobs for `--batch` mode |
 | `--normalize` | off | Peak-normalize output audio to -3 dB |
@@ -330,36 +330,29 @@ python main.py --backend kokoro --input-text "Hello" --output-file out.wav
 
 Parameters are passed as a JSON string. Available keys depend on the backend:
 
-| Key | Backends | Description |
-|-----|----------|-------------|
-| `temperature` | Most LLM-based | Sampling temperature (higher = more varied) |
-| `seed` | All CrispASR | Random seed for reproducible output |
-| `top_p` | LLM-based | Nucleus sampling threshold |
-| `repetition_penalty` | LLM-based | Penalize token repetition |
-| `tts_steps` | Diffusion/flow | Number of inference steps |
-| `speech_speed` | CrispASR | Rate multiplier (same as `--speech-speed`) |
-| `pitch_shift` | FastPitch | Hz offset (same as `--pitch-shift`) |
-| `top_k` | LLM-based | Top-K candidates |
-| `min_p` | LLM-based | Min-P threshold |
-| `cfg_weight` | Chatterbox | Classifier-free guidance weight |
-| `cfg_scale` | Chatterbox, F5, TADA | CFG scale for acoustic conditioning |
-| `exaggeration` | Chatterbox | Emotion exaggeration factor |
-| `length_scale` | VITS | Duration scaling factor |
-| `speaker_name` | Multi-speaker | Speaker name override |
-| `speaker_id` | Piper | Multi-speaker model ID |
-| `do_sample` | TADA | 0=greedy, 1=sample talker |
-| `num_candidates` | TADA | Acoustic flow-matching candidates |
-| `num_steps` | TADA, flow-matching | FM/diffusion inference steps |
-| `noise_temp` | TADA | FM noise temperature |
-| `noise_scale` | Piper | VITS variance |
-| `noise_w` | Piper | Stochastic duration predictor |
-| `max_speech_tokens` | Chatterbox | Max AR tokens |
-| `tts_speed` | OmniVoice | Target-length speed estimate |
+| Key | crispasr option | Description |
+|-----|-----------------|-------------|
+| `temperature` | `-tp` | Sampling temperature (higher = more varied) |
+| `seed` | `--seed` | Random seed for reproducible output |
+| `top_p` | `--top-p` | Nucleus sampling threshold |
+| `top_k` | `--top-k` | Top-K candidates |
+| `frequency_penalty` | `--frequency-penalty` | Penalize repeated tokens on autoregressive backends |
+| `tts_steps`, `num_steps` | `--tts-steps` | Diffusion / flow-matching inference steps |
+| `cfg_scale` | `--tts-cfg-scale` | CFG guidance scale (vibevoice, chatterbox, f5, tada, irodori) |
+| `speech_speed`, `tts_speed` | `--tts-speed` | Rate multiplier (same as `--speech-speed`) |
+| `duration` | `--tts-duration` | Exact output length in seconds (omnivoice) |
+| `max_speech_tokens`, `max_new_tokens` | `-n` | Max generated tokens on LLM backends |
+| `min_speech_tokens` | `--tts-min-speech-tokens` | Floor on generated length (moss-tts) |
+| `pitch_shift` | `--tts-pitch-shift` | Hz offset, FastPitch (same as `--pitch-shift`) |
+
+Other keys are ignored with a warning, as is any option the installed crispasr
+binary does not list in its `--help`: crispasr refuses unknown arguments, so
+passing one through would fail the whole synthesis.
 
 Example:
 ```bash
 python main.py --model-id crispasr_chatterbox \
-  --model-params '{"cfg_weight": 3.0, "exaggeration": 0.7, "temperature": 0.8}' \
+  --model-params '{"cfg_scale": 3.0, "temperature": 0.8}' \
   --input-text "Emotional speech test." --output-file chatterbox.wav
 ```
 

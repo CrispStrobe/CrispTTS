@@ -39,9 +39,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # numpy is pinned <2 (torch-stack compatibility) which has no
-        # cp313 wheels, so the supported range is 3.10–3.12.
-        python-version: ["3.10", "3.11", "3.12"]
+        # 3.13/3.14 resolve numpy 2.x; 3.10 still resolves 1.26-compatible
+        # ranges, so both numpy majors stay exercised.
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7

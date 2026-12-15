@@ -5,11 +5,13 @@ Requires the crispasr binary on PATH, at CRISPASR_EXECUTABLE, or at
 a common build location. Auto-downloads if not found.
 """
 
+import functools
 import hashlib
 import json
 import logging
 import os
 import platform
+import re
 import shutil
 import subprocess
 import tempfile
@@ -20,14 +22,22 @@ from utils import play_audio
 
 logger = logging.getLogger("CrispTTS.handlers.crispasr")
 
-_CRISPASR_RELEASE = "v0.8.57"
-_GITHUB_RELEASE_URL = f"https://github.com/CrispStrobe/CrispASR/releases/download/{_CRISPASR_RELEASE}"
-_RELEASE_SHA256 = {
-    "crispasr-linux-arm64.tar.gz": "d4fd9a8e3dc8e3e7901ae8c456fe04681b4c2185f70285692902b7e22c31cb22",
-    "crispasr-linux-x86_64.tar.gz": "fbe7f34ce647eb0c76e020bc2295c37d17ae8f166a3a9f009c16877aaec838d4",
-    "crispasr-macos-arm64.tar.gz": "b66466005a270ed7b1a2cb43c98e8815d6de74fbe0e9f4b735dc7a102494e02a",
-    "crispasr-macos-x86_64.tar.gz": "28702f6b1f13306506a534049d7ee792fabd0ee6bef3f0e90860af4d9dd28759",
-    "crispasr-windows-x86_64-cpu.zip": "08beddf6eb2fed9e4c099211945e0ddb591c16b8825edee46b664a2b2d04807e",
+_CRISPASR_RELEASE = "v0.8.60"
+# Asset -> (release tag, sha256). An asset may trail _CRISPASR_RELEASE when a
+# platform build is missing from the newest release: v0.8.60 shipped without
+# the Intel macOS archive (its build job was cancelled), so that platform keeps
+# v0.8.59 until a later release carries it again.
+_RELEASE_ASSETS = {
+    "crispasr-linux-arm64.tar.gz": (
+        _CRISPASR_RELEASE, "187aab59f04cffca9891bbe28a9daa585a9bc4b806ed19d13753cb333187e6b7"),
+    "crispasr-linux-x86_64.tar.gz": (
+        _CRISPASR_RELEASE, "f1b5c0d8908a40c2ac7671c1bd8cdae185edd303148fecbd167bd8cefdc874ef"),
+    "crispasr-macos-arm64.tar.gz": (
+        _CRISPASR_RELEASE, "025cdb693e4ddfde8e2fb8a43bf07320572039992a4e4071a5481a42afbffd19"),
+    "crispasr-macos-x86_64.tar.gz": (
+        "v0.8.59", "f3ff75a56541c6eb52e3d388eb2149d4f30bdc60cb8005d50beec6fe37e932fe"),
+    "crispasr-windows-x86_64-cpu.zip": (
+        _CRISPASR_RELEASE, "fb8627056e18729c10128e542eb64792ccf77083c2a4f66a14999b37f1d19cbb"),
 }
 _CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "crisptts", "crispasr")
 _SYNTHESIS_SEMAPHORE = threading.Semaphore(4)  # Limit concurrent streaming synthesis threads
@@ -57,7 +67,7 @@ def _find_crispasr():
 
     asset = _release_asset()
     if asset:
-        cached = _cached_executable(os.path.join(_CACHE_DIR, _CRISPASR_RELEASE, asset))
+        cached = _cached_executable(os.path.join(_CACHE_DIR, _RELEASE_ASSETS[asset][0], asset))
         if cached:
             candidates.append(cached)
 
@@ -113,12 +123,13 @@ def _download_crispasr():
         logger.warning("No pre-built CrispASR binary for %s/%s", platform.system(), platform.machine())
         return None
 
-    cache = os.path.join(_CACHE_DIR, _CRISPASR_RELEASE, asset)
+    release, sha256 = _RELEASE_ASSETS[asset]
+    cache = os.path.join(_CACHE_DIR, release, asset)
     if cached := _cached_executable(cache):
         return cached
 
     os.makedirs(os.path.dirname(cache), exist_ok=True)
-    url = f"{_GITHUB_RELEASE_URL}/{asset}"
+    url = f"https://github.com/CrispStrobe/CrispASR/releases/download/{release}/{asset}"
     logger.info("Downloading CrispASR from %s", url)
     try:
         with tempfile.TemporaryDirectory(dir=os.path.dirname(cache)) as temporary:
@@ -128,7 +139,7 @@ def _download_crispasr():
             with open(archive, "rb") as stream:
                 for block in iter(lambda: stream.read(1024 * 1024), b""):
                     checksum.update(block)
-            if checksum.hexdigest() != _RELEASE_SHA256[asset]:
+            if checksum.hexdigest() != sha256:
                 raise ValueError(f"CrispASR release checksum mismatch for {asset}")
             unpacked = os.path.join(temporary, "unpacked")
             if asset.endswith(".tar.gz"):
@@ -152,6 +163,37 @@ def _download_crispasr():
         logger.warning("Failed to install CrispASR: %s", exc)
         return None
     return _cached_executable(cache)
+
+
+# --model-params keys -> crispasr options.
+_PARAM_FLAGS = {
+    "temperature": "-tp",
+    "seed": "--seed",
+    "tts_steps": "--tts-steps",
+    "num_steps": "--tts-steps",
+    "top_p": "--top-p",
+    "top_k": "--top-k",
+    "frequency_penalty": "--frequency-penalty",
+    "cfg_scale": "--tts-cfg-scale",
+    "max_speech_tokens": "-n",
+    "max_new_tokens": "-n",
+    "min_speech_tokens": "--tts-min-speech-tokens",
+    "speech_speed": "--tts-speed",
+    "tts_speed": "--tts-speed",
+    "pitch_shift": "--tts-pitch-shift",
+    "duration": "--tts-duration",
+}
+
+
+@functools.lru_cache(maxsize=8)
+def _supported_options(exe):
+    """Options listed by ``exe --help``, or None when the help can't be read."""
+    try:
+        result = subprocess.run([exe, "--help"], capture_output=True, text=True, timeout=30)  # noqa: S603
+    except (OSError, subprocess.SubprocessError):
+        return None
+    options = frozenset(re.findall(r"(?<![\w-])(--?[A-Za-z][\w-]*)", result.stdout + result.stderr))
+    return options or None
 
 
 def _synthesis_command(exe, crisptts_model_config, text, voice_id_or_path_override,
@@ -205,64 +247,51 @@ def _synthesis_command(exe, crisptts_model_config, text, voice_id_or_path_overri
         cmd.extend(["--accept-license", license_tag])
 
     # --- CLI-injected synthesis flags (from main.py) ---
-    cli_speed = crisptts_model_config.get("_cli_speech_speed")
-    if cli_speed and cli_speed != 1.0:
-        cmd.extend(["--pace", str(cli_speed)])
-
     if crisptts_model_config.get("_cli_trim_silence"):
         cmd.append("--tts-trim-silence")
-
-    cli_steps = crisptts_model_config.get("_cli_tts_steps")
-    if cli_steps is not None:
-        cmd.extend(["--tts-steps", str(cli_steps)])
-
-    cli_pitch = crisptts_model_config.get("_cli_pitch_shift")
-    if cli_pitch and cli_pitch != 0.0:
-        cmd.extend(["--pitch-shift", str(cli_pitch)])
 
     if crisptts_model_config.get("_cli_no_spoken_disclaimer"):
         cmd.append("--no-spoken-disclaimer")
 
+    # Tuning options, filtered against what this binary accepts: crispasr exits
+    # on any unknown argument, so one unsupported flag would fail the whole
+    # synthesis. --tts-pitch-shift, for one, is newer than v0.8.60.
+    options = []
+    cli_speed = crisptts_model_config.get("_cli_speech_speed")
+    if cli_speed and cli_speed != 1.0:
+        options.append(("--tts-speed", cli_speed))
+    cli_steps = crisptts_model_config.get("_cli_tts_steps")
+    if cli_steps is not None:
+        options.append(("--tts-steps", cli_steps))
+    cli_pitch = crisptts_model_config.get("_cli_pitch_shift")
+    if cli_pitch and cli_pitch != 0.0:
+        options.append(("--tts-pitch-shift", cli_pitch))
     cli_lexicon = crisptts_model_config.get("_cli_lexicon")
     if cli_lexicon:
-        cmd.extend(["--lexicon", cli_lexicon])
+        options.append(("--g2p-dict", cli_lexicon))
 
-    # Parse model params override
     if model_params_override:
         try:
             params = json.loads(model_params_override)
         except json.JSONDecodeError:
             logger.warning("Could not parse --model-params JSON: %s", model_params_override)
             params = {}
+        for key, value in params.items():
+            if flag := _PARAM_FLAGS.get(key):
+                options.append((flag, value))
+            else:
+                logger.warning("CrispASR has no option for model parameter '%s'; ignoring it", key)
 
-        param_map = {
-            "temperature": "-tp",
-            "seed": "--seed",
-            "tts_steps": "--tts-steps",
-            "top_p": "--top-p",
-            "top_k": "--top-k",
-            "min_p": "--min-p",
-            "repetition_penalty": "--repetition-penalty",
-            "cfg_weight": "--cfg-weight",
-            "cfg_scale": "--tts-cfg-scale",
-            "exaggeration": "--exaggeration",
-            "length_scale": "--length-scale",
-            "speaker_name": "--speaker-name",
-            "speech_speed": "--pace",
-            "pitch_shift": "--pitch-shift",
-            "do_sample": "--tts-do-sample",
-            "num_candidates": "--tts-num-candidates",
-            "num_steps": "--tts-num-steps",
-            "noise_temp": "--tts-noise-temp",
-            "noise_scale": "--tts-noise-scale",
-            "noise_w": "--tts-noise-w",
-            "speaker_id": "--tts-speaker-id",
-            "max_speech_tokens": "--tts-max-speech-tokens",
-            "tts_speed": "--tts-speed",
-        }
-        for key, flag in param_map.items():
-            if key in params:
-                cmd.extend([flag, str(params[key])])
+    supported = _supported_options(exe)
+    emitted = set()
+    for flag, value in options:
+        if flag in emitted:
+            continue  # the explicit CLI flag, listed first, wins over --model-params
+        if supported is not None and flag not in supported:
+            logger.warning("This crispasr binary has no %s option; ignoring it", flag)
+            continue
+        cmd.extend([flag, str(value)])
+        emitted.add(flag)
 
     return cmd
 

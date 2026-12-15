@@ -4,19 +4,24 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "crisptts"
-version = "0.9.14"
+version = "0.9.15"
 description = "Modular German Text-to-Speech synthesizer with 28+ TTS engines"
 readme = "readme.md"
 license = "EUPL-1.2"
 requires-python = ">=3.10"
 dependencies = [
     "requests>=2.25.0",
-    "numpy>=1.26.0,<2.0.0",
+    # No upper bound: the core code runs on numpy 1.26 and 2.x alike, and a
+    # <2 cap made the wheel uninstallable next to packages that need 2.x
+    # (kokoro-onnx) and on Pythons that numpy 1.x never shipped for (3.13+).
+    "numpy>=1.26.0",
     # soundfile and pydub are NOT optional: without them the AI-provenance
     # marking required by EU AI Act Art. 50(2) cannot be applied, and CrispTTS
     # fails closed rather than emitting unmarked synthetic audio.
     "soundfile>=0.12.0",
     "pydub>=0.25.1",
+    # pydub imports audioop, which Python 3.13 removed from the stdlib.
+    "audioop-lts>=0.2.1; python_version >= '3.13'",
     # Container metadata for FLAC/Opus provenance tags.
     "mutagen>=1.47.0",
     # C2PA content credentials, signed by default with the bundled development

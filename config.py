@@ -1026,7 +1026,7 @@ GERMAN_TTS_MODELS = {
 }
 
 
-# CrispASR v0.8.57 --list-backends-json, filtered by the TTS capability.
+# CrispASR v0.8.60 --list-backends-json, filtered by the TTS capability.
 # The hand-configured presets above keep their established IDs and defaults.
 _CRISPASR_TTS_BACKENDS = (
     "arktts", "audio8-tts", "bananamind-tts", "bark", "bark-tts", "bt2-tts", "chatterbox",

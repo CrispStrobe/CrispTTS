@@ -2753,3 +2753,42 @@ five times too slow. Green is not the same as correct, and the interesting
 signal was in the number nobody was asserting on.
 
 ### Status: COMPLETE — 472 pass, 7 skipped, ruff clean
+
+---
+
+## Phase 35: numpy 2, Python 3.13+, and flags crispasr never had (v0.9.15)
+
+Issue #15: on Windows with Python 3.14, `crisptts` and `kokoro-onnx` could not be
+installed together. CrispTTS required `numpy<2`, kokoro-onnx requires
+`numpy>=2.0.2`, and numpy 1.x has no wheels for 3.13 or 3.14 at all. The cap
+was a leftover from the torch-stack `requirements.txt`. The core code doesn't
+use any API that numpy 2 removed, and the suite passes on both 1.26.4 and 2.5.5.
+The cap is gone, and CI now covers 3.10 through 3.14.
+
+The 3.13 matrix entry found the next problem: pydub imports `audioop`, which
+3.13 removed from the stdlib. pydub is a core dependency because it handles MP3/Opus
+marking, so on 3.13+ CrispTTS now also requires `audioop-lts`.
+
+Updating to CrispASR v0.8.60 raised the question of whether every flag the handler
+passes actually exists. Many didn't. crispasr exits on any unknown argument,
+and `--speech-speed` produced `--pace`, so it had never worked with any
+CrispASR backend. The same was true of `--pitch-shift`, `--lexicon`, and most of the
+`--model-params` map (`--min-p`, `--exaggeration`, `--cfg-weight`,
+`--tts-noise-*`, ...). Each was checked against the v0.8.60 binary:
+
+- speed → `--tts-speed` (measured: 1.3 shortens a kokoro line 3.62 s → 2.88 s)
+- lexicon → `--g2p-dict`, `num_steps` → `--tts-steps`, `max_speech_tokens` → `-n`
+- keys with no crispasr equivalent are dropped with a warning
+- optional flags are filtered against the binary's own `--help`, so a user's
+  older or newer build gets what it supports instead of a hard failure
+
+Pitch shift had a library implementation in CrispASR's FastPitch but no CLI
+flag. Adding one (CrispASR PR #690, `--tts-pitch-shift`) also showed that the
+shift was added to *normalized* pitch, so "+50 Hz" meant +50 standard
+deviations (pitch_std is 68.5 Hz in the shipped GGUF). CrispTTS passes the new
+flag whenever the binary lists it.
+
+The pinned release is v0.8.60. Intel macOS stays on v0.8.59 because v0.8.60's
+build of that archive was cancelled.
+
+### Status: COMPLETE — 475 pass, 10 skipped on numpy 1.26.4 and 2.5.5, ruff clean
