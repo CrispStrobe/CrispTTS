@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "crisptts"
-version = "0.9.15"
+version = "0.9.16"
 description = "Modular German Text-to-Speech synthesizer with 28+ TTS engines"
 readme = "readme.md"
 license = "EUPL-1.2"
@@ -86,6 +86,11 @@ metadata = [
 # part of the core install now, so this adds nothing.
 provenance = [
     "c2pa-python>=0.37.0",
+]
+# In-process CrispASR engines: the crispasr wheel bundles libcrispasr, so
+# models stay loaded between calls instead of the binary reloading them.
+crispasr = [
+    "crispasr>=0.8.60",
 ]
 text-extraction = [
     "pypdfium2>=4.0.0",
